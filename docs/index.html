@@ -8,7 +8,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 
@@ -87,10 +87,17 @@
   </header>
   <div class="photo-bar">
     <button id="btnFav" type="button" aria-label="お気に入り">
-      <svg viewBox="0 0 24 24" width="26" height="26"><path id="favPath" d="M12 21s-7.5-4.9-10-9.3C.4 8.6 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.4 5c3.4 0 5.3 3.6 3.6 6.7C19.5 16.1 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="1.7" transform="scale(0.92) translate(1,0)"/></svg>
+      <svg viewBox="0 0 24 24" width="24" height="24"><path id="favPath" d="M12 21s-7.5-4.9-10-9.3C.4 8.6 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.4 5c3.4 0 5.3 3.6 3.6 6.7C19.5 16.1 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="1.7" transform="scale(0.92) translate(1,0)"/></svg>
+      <span>お気に入り</span>
     </button>
-    <button id="btnDraw" type="button">描く</button>
-    <button id="btnShare" type="button">共有</button>
+    <button id="btnDraw" type="button">
+      <svg viewBox="0 0 24 24" width="24" height="24"><path d="M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25zM20.7 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z" fill="currentColor"/></svg>
+      <span>描く</span>
+    </button>
+    <button id="btnShare" type="button">
+      <svg viewBox="0 0 24 24" width="24" height="24"><path d="M12 2.5l3.2 3.2-1.1 1.1L12.7 5.4v10h-1.4v-10L9.9 6.8 8.8 5.7 12 2.5zM6 9h4v1.5H7.5v9h9v-9H14V9h4v11.5H6V9z" fill="currentColor"/></svg>
+      <span>共有</span>
+    </button>
   </div>
 </section>
 
@@ -121,9 +128,9 @@
       <span id="colorSwatch" class="color-swatch"></span>
     </label>
     <div id="widthRow" class="width-row">
-      <button type="button" data-w="0" aria-label="細い"><span class="wdot" style="width:6px;height:6px"></span></button>
-      <button type="button" data-w="1" class="on" aria-label="中"><span class="wdot" style="width:11px;height:11px"></span></button>
-      <button type="button" data-w="2" aria-label="太い"><span class="wdot" style="width:17px;height:17px"></span></button>
+      <button type="button" data-w="0" aria-label="細い"><span class="wline" style="height:3px"></span></button>
+      <button type="button" data-w="1" class="on" aria-label="中"><span class="wline" style="height:6px"></span></button>
+      <button type="button" data-w="2" aria-label="太い"><span class="wline" style="height:10px"></span></button>
     </div>
     <button id="btnUndo" class="tool-btn icon-btn" type="button" aria-label="もどす" disabled>
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62C8.79 10.54 10.54 10 12.5 10c2.48 0 4.5 2.02 4.5 4.5S14.98 19 12.5 19c-1.35 0-2.6-.6-3.46-1.54L6.6 19.92C8.18 21.03 10.27 21.5 12.5 21.5c4.14 0 7.5-3.36 7.5-7.5S16.64 8 12.5 8z" fill="currentColor"/></svg>
@@ -174,7 +181,7 @@
       <p class="test-note">閲覧期限が1分になります</p>
     </div>
     <div class="sheet-row version-row">
-      <span id="versionLabel" data-noguard>8カメラ 0.1.4</span>
+      <span id="versionLabel" data-noguard>8カメラ 0.1.5</span>
     </div>
   </div>
 </div>
@@ -190,6 +197,6 @@
   </div>
 </div>
 
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
