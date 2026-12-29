@@ -8,7 +8,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=1">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 
@@ -20,7 +20,11 @@
     <div id="camError" class="hidden">
       <p>カメラを使えません</p>
       <button id="btnCamRetry" type="button">カメラを許可する</button>
+      <button id="btnFileShot" type="button">カメラで撮る</button>
     </div>
+    <input id="fileCapture" type="file" accept="image/*" capture="environment" class="hidden">
+    <div id="camToast" class="hidden"></div>
+    <div id="camDiag" class="hidden"></div>
   </div>
   <div class="cam-top">
     <div class="counter-window"><span id="remainCount">8</span></div>
@@ -139,13 +143,16 @@
     <div class="sheet-row">
       <button id="btnWipe" class="danger" type="button">全データを削除</button>
     </div>
+    <div class="sheet-row">
+      <button id="btnUpdate" type="button">更新</button>
+    </div>
     <div id="testRow" class="sheet-row hidden">
       <label class="switch-row"><span>テストモード</span><input type="checkbox" id="chkTestMode"></label>
       <button id="btnDayReset" type="button">1日の撮影カウンタをリセット</button>
       <p class="test-note">閲覧期限が1分になります</p>
     </div>
     <div class="sheet-row version-row">
-      <span id="versionLabel" data-noguard>8カメラ 0.1.0</span>
+      <span id="versionLabel" data-noguard>8カメラ 0.1.1</span>
     </div>
   </div>
 </div>
@@ -161,6 +168,6 @@
   </div>
 </div>
 
-<script src="app.js?v=1"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

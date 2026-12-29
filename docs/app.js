@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.1';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -249,14 +249,56 @@ const video = $('#finder');
 let stream = null, capturing = false, audioCtx = null;
 async function startCamera() {
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
+    let s = null;
+    try {
+      /* minimal constraints: facingMode is ideal-only, no exact size/framerate (iOS OverconstrainedError guard) */
+      s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+    } catch (e) {
+      s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    stream = s;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('muted', '');
     video.srcObject = stream;
+    try { await video.play(); } catch (e) {
+      video.addEventListener('loadedmetadata', () => { video.play().catch(() => {}); }, { once: true });
+    }
     $('#camError').classList.add('hidden');
+    diag('camera started');
   } catch (e) {
     $('#camError').classList.remove('hidden');
+    diag('getUserMedia failed: ' + (e && e.name) + ' ' + (e && e.message));
   }
 }
 $('#btnCamRetry').addEventListener('click', startCamera);
+let toastTimer = null;
+function showCamMsg(msg) {
+  const t = $('#camToast');
+  t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), settings.testMode ? 6000 : 2800);
+}
+/* test-mode diagnostics: last few events/errors on screen, for real-device debugging */
+const diagLines = [];
+function diag(msg) {
+  if (!settings.testMode) return;
+  const el = $('#camDiag');
+  diagLines.push(new Date().toLocaleTimeString('ja-JP') + ' ' + msg);
+  while (diagLines.length > 4) diagLines.shift();
+  el.textContent = diagLines.join('\n');
+  el.classList.remove('hidden');
+}
+async function waitFrame(timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (video.readyState >= 2 && video.videoWidth > 0) return true;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return video.readyState >= 2 && video.videoWidth > 0;
+}
 function shutterSound() {
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -290,12 +332,44 @@ async function setTorch(on) {
   } catch (e) {}
   return false;
 }
+/* immediate press feedback: blackout + shutter sound come first, before any capture work */
+function pressFeedback() {
+  shutterSound();
+  const bo = $('#blackout'); bo.classList.add('on'); setTimeout(() => bo.classList.remove('on'), 110);
+}
+/* shared save path: used by the live capture and the file-input fallback alike */
+async function savePhoto(blob, useFlash) {
+  const idx = currentRoll.shotCount + 1;
+  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], favorite: false, flashUsed: useFlash };
+  await dbPut('photos', photo);
+  currentRoll.shotCount = idx;
+  if (idx >= 8) {
+    currentRoll.state = 'ready';
+    currentRoll.completedAt = photo.capturedAt;
+    currentRoll.developAt = photo.capturedAt;
+    await dbPut('rolls', currentRoll);
+    currentRoll = await getOrCreateShootingRoll();
+  } else {
+    await dbPut('rolls', currentRoll);
+  }
+}
 async function capture() {
-  if (capturing || !stream || !currentRoll) return;
-  const tc = await todayCount();
-  if (tc >= 24 || currentRoll.shotCount >= 8) { updateCounters(); return; }
+  if (capturing || !currentRoll) return;
+  if (!stream) { $('#camError').classList.remove('hidden'); diag('capture: no stream'); return; }
   capturing = true; $('#shutterBtn').disabled = true;
   try {
+    const tc = await todayCount();
+    if (tc >= 24) { showCamMsg('今日はもう撮れません'); return; }
+    if (currentRoll.shotCount >= 8) { return; }
+    if (!await waitFrame(1800)) {
+      /* frame not arrived yet: try to (re)start playback once, then wait again */
+      try { await video.play(); } catch (e) {}
+      if (!await waitFrame(1800)) {
+        showCamMsg('カメラの準備ができていません');
+        diag('frame timeout: readyState=' + video.readyState + ' videoWidth=' + video.videoWidth);
+        return;
+      }
+    }
     let useFlash = settings.flash === 'on';
     if (settings.flash === 'auto') useFlash = frameBrightness() < 55;
     let torchOn = false;
@@ -312,26 +386,68 @@ async function capture() {
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
     if (torchOn) await setTorch(false);
     const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
-    const idx = currentRoll.shotCount + 1;
-    const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], favorite: false, flashUsed: useFlash };
-    await dbPut('photos', photo);
-    currentRoll.shotCount = idx;
-    shutterSound();
-    const bo = $('#blackout'); bo.classList.add('on'); setTimeout(() => bo.classList.remove('on'), 110);
-    if (idx >= 8) {
-      currentRoll.state = 'ready';
-      currentRoll.completedAt = photo.capturedAt;
-      currentRoll.developAt = photo.capturedAt;
-      await dbPut('rolls', currentRoll);
-      currentRoll = await getOrCreateShootingRoll();
-    } else {
-      await dbPut('rolls', currentRoll);
-    }
+    if (!blob) { showCamMsg('撮影に失敗しました'); return; }
+    await savePhoto(blob, useFlash);
+  } catch (e) {
+    showCamMsg('撮影に失敗しました');
+    diag('capture error: ' + (e && e.name) + ' ' + (e && e.message));
   } finally {
     capturing = false; $('#shutterBtn').disabled = false; updateCounters(true);
   }
 }
-$('#shutterBtn').addEventListener('click', capture);
+/* shutter trigger: pointerup (reliable on mobile) + click (mouse/keyboard), deduped so one press = one shot.
+   Feedback (blackout + sound) fires immediately on press, before any capture work. */
+let lastTrigger = 0;
+function shutterTrigger() {
+  const now = Date.now();
+  if (now - lastTrigger < 450) return;
+  lastTrigger = now;
+  diag('shutter pressed');
+  pressFeedback();
+  capture();
+}
+$('#shutterBtn').addEventListener('pointerup', shutterTrigger);
+$('#shutterBtn').addEventListener('click', shutterTrigger);
+/* fallback: when getUserMedia is unavailable (e.g. home-screen PWA), shoot via the OS camera through a capture file input */
+$('#btnFileShot').addEventListener('click', async () => {
+  if (!currentRoll) return;
+  const tc = await todayCount();
+  if (tc >= 24) { showCamMsg('今日はもう撮れません'); return; }
+  if (currentRoll.shotCount >= 8) { updateCounters(); return; }
+  $('#fileCapture').click();
+});
+$('#fileCapture').addEventListener('change', async e => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file || capturing || !currentRoll) return;
+  const tc = await todayCount();
+  if (tc >= 24 || currentRoll.shotCount >= 8) { updateCounters(); return; }
+  capturing = true;
+  try {
+    let bmp = null;
+    try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+    catch (err) { try { bmp = await createImageBitmap(file); } catch (err2) {} }
+    if (!bmp) { showCamMsg('写真を読み込めませんでした'); return; }
+    const vw = bmp.width, vh = bmp.height;
+    const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
+    if (sh > vh) { sh = vh; sw = vh * targetAR; }
+    const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+    const scale = Math.min(1, 1600 / Math.max(sw, sh));
+    const W = Math.round(sw * scale), H = Math.round(sh * scale);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    cv.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, W, H);
+    if (bmp.close) bmp.close();
+    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob) { showCamMsg('撮影に失敗しました'); return; }
+    await savePhoto(blob, false);
+    pressFeedback();
+  } catch (e) {
+    showCamMsg('撮影に失敗しました');
+    diag('file capture error: ' + (e && e.name) + ' ' + (e && e.message));
+  } finally {
+    capturing = false; updateCounters(true);
+  }
+});
 async function updateCounters(pop) {
   if (!currentRoll) return;
   const remain = 8 - currentRoll.shotCount;
@@ -681,12 +797,35 @@ $('#btnInstall').addEventListener('click', async () => {
   if (deferredInstall) { deferredInstall.prompt(); deferredInstall = null; }
   else $('#installGuide').classList.remove('hidden');
 });
-$('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; saveSettings(); });
+$('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; if (!settings.testMode) $('#camDiag').classList.add('hidden'); saveSettings(); });
 $('#btnDayReset').addEventListener('click', async () => {
   const photos = await dbAll('photos');
   const tk = dayKey(Date.now());
   settings.dayBase = { date: tk, count: photos.filter(p => dayKey(p.capturedAt) === tk).length };
   saveSettings(); updateCounters();
+});
+$('#btnUpdate').addEventListener('click', async () => {
+  /* check for a new Service Worker; the new SW skipWaiting()s and the controllerchange handler reloads.
+     IndexedDB is never touched here — only the SW cache is replaced by the new SW itself. */
+  let willReload = false;
+  if ('serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) {
+        await reg.update();
+        if (reg.installing || reg.waiting) willReload = true;
+      }
+    } catch (e) {}
+  }
+  if (willReload) {
+    /* give the new SW a moment to activate; controllerchange reloads first if it fires */
+    setTimeout(() => location.reload(), 1500);
+  } else {
+    /* no SW / no update found: reload with a cache-busting query */
+    const u = new URL(location.href);
+    u.searchParams.set('u', Date.now().toString());
+    location.replace(u.toString());
+  }
 });
 $('#btnWipe').addEventListener('click', () => askConfirm('すべての写真とロールを削除しますか？', '削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
@@ -713,6 +852,7 @@ $('#btnWipe').addEventListener('click', () => askConfirm('すべての写真と�
   let lastEnd = 0, pinchUntil = 0;
   document.addEventListener('touchstart', e => { if (e.touches.length > 1) pinchUntil = Date.now() + 400; }, { passive: true });
   document.addEventListener('touchend', e => {
+    if (e.target.closest && e.target.closest('#shutterBtn')) return; /* never let the zoom guard eat a shutter tap (its preventDefault would suppress the click) */
     if (e.target.closest && e.target.closest('[data-noguard]')) return;
     if (e.target.closest && e.target.closest('input,textarea,select')) return;
     const now = Date.now();
