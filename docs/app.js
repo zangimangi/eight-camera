@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.7';
+const APP_VERSION = '0.1.8';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -21,6 +21,7 @@ function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 9); }
 function dayKey(ts) { const d = new Date(ts); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
 function fmtDate(ts) { const d = new Date(ts); return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate(); }
+function fmtDateTime(ts) { if (!ts) return fmtDate(ts); const d = new Date(ts); const p = n => String(n).padStart(2, '0'); return fmtDate(ts) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); }
 function fileStamp(ts) {
   const d = new Date(ts), p = n => String(n).padStart(2, '0');
   return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
@@ -271,8 +272,10 @@ document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click'
 
 /* ---------- confirm dialog ---------- */
 let confirmCb = null;
-function askConfirm(msg, yesLabel, cb) {
+function askConfirm(msg, yesLabel, cb, detail) {
   $('#confirmMsg').textContent = msg;
+  const det = $('#confirmDetail');
+  if (det) { if (detail) { det.textContent = detail; det.classList.remove('hidden'); } else { det.textContent = ''; det.classList.add('hidden'); } }
   $('#btnConfirmYes').textContent = yesLabel || '削除';
   confirmCb = cb; $('#confirmDlg').classList.remove('hidden');
 }
@@ -594,7 +597,7 @@ async function renderAlbum() {
   for (const r of rolls) {
     const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
     if (r.state === 'ready') {
-      card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
+      card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
       card.addEventListener('click', async () => {
         r.state = 'developed'; await dbPut('rolls', r);
         currentRollId = r.id; go('roll'); renderRoll(r.id);
@@ -603,7 +606,7 @@ async function renderAlbum() {
       const photos = await photosOfRoll(r.id);
       const cover = photos[0] ? await processedCanvas(photos[0]) : null;
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
-      card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
+      card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
       card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
       const sb = document.createElement('button'); sb.type = 'button'; sb.className = 'rc-share'; sb.textContent = '共有';
       sb.addEventListener('click', e => { e.stopPropagation(); openShareSheet(r.id); });
@@ -624,8 +627,8 @@ $('#btnSelectMode').addEventListener('click', () => {
 });
 async function renderRoll(rollId) {
   const roll = await dbGet('rolls', rollId); if (!roll) { back(); return; }
-  $('#rollTitle').textContent = fmtDate(roll.developAt);
-  $('#rollMeta').textContent = 'あと' + daysLeft(roll) + '日';
+  $('#rollTitle').textContent = fmtDateTime(roll.developAt);
+  $('#rollMeta').textContent = fmtDate(roll.developAt) + ' 撮影 ・ あと' + daysLeft(roll) + '日';
   selecting = false; selected.clear();
   $('#btnSelectMode').textContent = '選択';
   $('#grid').classList.remove('selecting'); $('#selBar').classList.add('hidden');
@@ -820,8 +823,11 @@ async function renderBoard() {
   for (const p of favs) {
     const cv = await processedCanvas(p);
     const el = document.createElement('div'); el.className = 'print';
-    const ang = (mulberry32(hashStr(p.id))() * 5.2 - 2.6).toFixed(2);
-    el.style.transform = 'rotate(' + ang + 'deg)';
+    const rngB = mulberry32(hashStr(p.id));
+    const ang = (rngB() * 5.2 - 2.6).toFixed(2);
+    const oy = Math.round(rngB() * 10 - 5);
+    el.style.transform = 'rotate(' + ang + 'deg) translateY(' + oy + 'px)';
+    el.style.marginTop = (rngB() * 6).toFixed(1) + 'px';
     el.style.boxShadow = (-ang * 0.9).toFixed(1) + 'px 9px 18px rgba(62,38,8,.30), 0 1px 1px rgba(62,38,8,.20)';
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
     el.appendChild(img);
@@ -1010,11 +1016,25 @@ let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
 $('#btnSettings').addEventListener('click', () => { renderSettings(); sheet.classList.remove('hidden'); });
 sheet.querySelector('.sheet-backdrop').addEventListener('click', () => sheet.classList.add('hidden'));
+async function updateStorageInfo() {
+  const el = $('#storageInfo'); if (!el) return;
+  try {
+    if (navigator.storage && navigator.storage.estimate) {
+      const est = await navigator.storage.estimate();
+      const used = est.usage || 0;
+      const mb = used >= 1024 * 1024 ? (used / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(used / 1024)) + ' KB';
+      el.textContent = '使用量 約' + mb;
+      return;
+    }
+  } catch (e) {}
+  el.textContent = '使用量 —';
+}
 function isStandalone() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone; }
 async function renderSettings() {
   $('#installRow').classList.toggle('hidden', isStandalone());
   $('#installGuide').classList.add('hidden');
-  $('#testRow').classList.toggle('hidden', !settings.testUnlocked);
+  const devSec = $('#devSection'); if (devSec) devSec.classList.toggle('hidden', !settings.testUnlocked);
+  updateStorageInfo();
   $('#chkTestMode').checked = !!settings.testMode;
   const list = $('#rollDeleteList'); list.innerHTML = '';
   const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
@@ -1022,13 +1042,17 @@ async function renderSettings() {
   if (!rolls.length) list.innerHTML = '<p class="test-note">現像済みのロールはありません</p>';
   for (const r of rolls) {
     const row = document.createElement('div'); row.className = 'roll-del-row';
-    row.innerHTML = '<span>' + fmtDate(r.developAt) + ' のロール</span>';
+    row.innerHTML = '<span>' + fmtDateTime(r.developAt) + ' のロール</span>';
     const b = document.createElement('button'); b.type = 'button'; b.textContent = '削除';
-    b.addEventListener('click', () => askConfirm(fmtDate(r.developAt) + ' のロールを削除しますか？', '削除', async () => {
+    b.addEventListener('click', async () => {
       const photos = await photosOfRoll(r.id);
-      for (const p of photos) await dbDel('photos', p.id);
-      await dbDel('rolls', r.id); renderSettings();
-    }));
+      const favN = photos.filter(p => p.favorite).length;
+      const detail = photos.length + '枚の写真を削除します。' + (favN ? ' お気に入り ' + favN + '枚もこのロールから削除されます（コルクボードの永続分は除く）。' : '') + ' 元に戻せません。';
+      askConfirm(fmtDateTime(r.developAt) + ' のロールを削除しますか？', '削除', async () => {
+        for (const p of photos) await dbDel('photos', p.id);
+        await dbDel('rolls', r.id); renderSettings();
+      }, detail);
+    });
     row.appendChild(b); list.appendChild(row);
   }
 }
@@ -1066,11 +1090,16 @@ $('#btnUpdate').addEventListener('click', async () => {
     location.replace(u.toString());
   }
 });
-$('#btnWipe').addEventListener('click', () => askConfirm('すべての写真とロールを削除しますか？', '削除', async () => {
+$('#btnWipe').addEventListener('click', async () => {
+  const allRolls = await dbAll('rolls'); const allPhotos = await dbAll('photos');
+  const favN = allPhotos.filter(p => p.favorite).length;
+  const detail = 'ロール ' + allRolls.length + '本 ・ 写真 ' + allPhotos.length + '枚' + (favN ? '（お気に入り ' + favN + '枚を含む）' : '') + ' をすべて削除します。お気に入りも消え、元に戻せません。';
+  askConfirm('すべての写真とロールを削除しますか？', 'すべて削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
   currentRoll = await getOrCreateShootingRoll();
   sheet.classList.add('hidden'); updateCounters();
-}));
+  }, detail);
+});
 /* hidden test mode: 5 taps on version within 1s */
 (() => {
   let taps = [];
