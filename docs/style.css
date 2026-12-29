@@ -1,3 +1,9 @@
+/* double-tap zoom off everywhere (v0.1.9): the universal selector is deliberate —
+   a limited selector left div/span/svg/canvas uncovered and zoom survived in the
+   home-screen PWA. manipulation still allows pan (scroll) and the browser pinch
+   gesture; elements with custom pinch handling override with touch-action:none
+   (#photoStage, .draw-stage, #drawCanvas, #photoImg), which blocks it too.
+   The JS touchend guard in app.js is the second layer. */
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 :root{
   --bg:#111113; --ink:#17171a; --paper:#f3f0ea; --paper-card:#fffdf9; --paper-warm:#eae5da;
@@ -250,3 +256,8 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #photoImg{will-change:transform,opacity}
 .photo-bar button{min-width:64px}
 @media (max-width:380px){.draw-tools{gap:6px;padding-left:8px;padding-right:8px}.width-row button{width:36px}}
+
+/* ============ v0.1.9 double-tap zoom: pinch only ============ */
+/* the viewer <img> itself is the touch target, so pin it to none as well as its
+   stage: the viewer's pinch zoom is fully custom (pointer events) */
+#photoImg{touch-action:none}

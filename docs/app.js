@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.8';
+const APP_VERSION = '0.1.9';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -761,25 +761,29 @@ $('#btnFav').addEventListener('click', async () => {
 });
 $('#btnShare').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) shareOrDownload([p]); });
 $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) openDraw(p); });
-/* viewer chrome: a clean single tap (not a swipe, pinch or double tap) toggles the bars */
+/* viewer chrome: a clean single tap (not a swipe or pinch) toggles the bars.
+   There is no double-tap zoom anywhere in the app (v0.1.9: pinch only), so the
+   toggle fires immediately instead of waiting to disambiguate a second tap. */
 (() => {
-  let sx = 0, sy = 0, st = 0, timer = 0;
+  let sx = 0, sy = 0, st = 0, multi = false;
   const active = new Set();
   stage.addEventListener('pointerdown', e => {
+    if (active.size > 0) multi = true; // a second finger makes this a pinch, never a tap
     active.add(e.pointerId);
-    sx = e.clientX; sy = e.clientY; st = Date.now();
+    if (active.size === 1) { sx = e.clientX; sy = e.clientY; st = Date.now(); }
   });
   stage.addEventListener('pointerup', e => {
     active.delete(e.pointerId);
-    if (active.size > 0) return; // pinch: not a tap
+    if (active.size > 0) return; // fingers still down: pinch in progress
+    const wasMulti = multi; multi = false;
+    if (wasMulti) return; // the gesture was a pinch: not a tap
     if (Math.hypot(e.clientX - sx, e.clientY - sy) > 8 || Date.now() - st > 300) return;
-    if (timer) { clearTimeout(timer); timer = 0; return; } // second tap: leave it to double-tap zoom
-    timer = setTimeout(() => { timer = 0; $('#view-photo').classList.toggle('ui-hide'); }, 280);
+    $('#view-photo').classList.toggle('ui-hide');
   });
-  stage.addEventListener('pointercancel', e => active.delete(e.pointerId));
+  stage.addEventListener('pointercancel', e => { active.delete(e.pointerId); if (!active.size) multi = false; });
 })();
 (() => {
-  const ptrs = new Map(); let startDist = 0, startScale = 1, lastTap = 0, downX = 0, downY = 0, moved = false;
+  const ptrs = new Map(); let startDist = 0, startScale = 1, downX = 0, downY = 0, moved = false;
   stage.addEventListener('pointerdown', e => {
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (ptrs.size === 1) { downX = e.clientX; downY = e.clientY; moved = false; }
@@ -801,10 +805,8 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
   stage.addEventListener('pointerup', e => {
     ptrs.delete(e.pointerId);
     if (ptrs.size) return;
-    const now = Date.now();
-    if (now - lastTap < 300 && pv.scale === 1) { pv.scale = 2.5; applyPv(); lastTap = 0; return; }
-    if (now - lastTap < 300 && pv.scale > 1) { pv = { scale: 1, tx: 0, ty: 0 }; applyPv(); lastTap = 0; return; }
-    lastTap = now;
+    /* no double-tap zoom (v0.1.9): a second quick tap does nothing here;
+       zoom is pinch only, handled in pointermove above */
     if (!moved) return;
     const dx = e.clientX - downX, dy = e.clientY - downY;
     if (pv.scale === 1) {
@@ -1115,7 +1117,18 @@ $('#btnWipe').addEventListener('click', async () => {
   });
 })();
 
-/* ---------- double-tap zoom guard ---------- */
+/* ---------- double-tap zoom guard (v0.1.9: applies to every screen/element) ----------
+   Layer 1 is CSS: `* { touch-action: manipulation }` in style.css covers every
+   element including div/span/svg/canvas (elements with their own pinch handling
+   — photo stage, draw canvas — use touch-action:none, which also blocks it).
+   This JS layer catches what CSS alone misses (notably iOS home-screen PWA):
+   a second touchend within 300ms is preventDefault()ed so its click never fires.
+   Exclusions, each a past real bug if guarded:
+   - #shutterBtn: preventDefault would eat the shutter click (v0.1.1 no-response bug)
+   - [data-noguard]: self-managed gesture areas (photo stage, grid pinch, draw
+     stage, colour picker, version label's 5-tap test-mode unlock)
+   - form inputs: colour picker etc. must keep their native tap behaviour
+   - multi-touch: pinch must never be suppressed (pinchUntil window) */
 (() => {
   let lastEnd = 0, pinchUntil = 0;
   document.addEventListener('touchstart', e => { if (e.touches.length > 1) pinchUntil = Date.now() + 400; }, { passive: true });
