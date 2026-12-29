@@ -1,0 +1,781 @@
+'use strict';
+const APP_VERSION = '0.1.0';
+const $ = s => document.querySelector(s);
+
+/* ---------- settings (localStorage: settings only) ---------- */
+const SET_KEY = 'eight-camera-settings';
+let settings = { flash: 'auto', testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
+try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) {}
+function saveSettings() { try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {} }
+
+/* ---------- utils ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 9); }
+function dayKey(ts) { const d = new Date(ts); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+function fmtDate(ts) { const d = new Date(ts); return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate(); }
+function fileStamp(ts) {
+  const d = new Date(ts), p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+
+/* ---------- ZIP (store-only, no external lib) ---------- */
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; }
+  return t;
+})();
+function crc32(u8) { let c = -1; for (let i = 0; i < u8.length; i++) c = (c >>> 8) ^ CRC_TABLE[(c ^ u8[i]) & 0xFF]; return (c ^ -1) >>> 0; }
+async function zipBlob(entries) {
+  const enc = new TextEncoder(); const chunks = []; const central = []; let offset = 0;
+  for (const e of entries) {
+    const data = new Uint8Array(await e.blob.arrayBuffer());
+    const name = enc.encode(e.name); const crc = crc32(data);
+    const d = new Date(e.time || Date.now());
+    const dosT = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF;
+    const dosD = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
+    lh.setUint16(10, dosT, true); lh.setUint16(12, dosD, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, name.length, true);
+    chunks.push(new Uint8Array(lh.buffer), name, data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+    ch.setUint16(12, dosT, true); ch.setUint16(14, dosD, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + data.length;
+  }
+  let cenSize = 0; for (const c of central) cenSize += c.length;
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, cenSize, true); end.setUint32(16, offset, true);
+  return new Blob([...chunks, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+}
+
+/* ---------- IndexedDB ---------- */
+let db = null;
+function openDB() {
+  return new Promise((res, rej) => {
+    const rq = indexedDB.open('eight-camera', 1);
+    rq.onupgradeneeded = () => {
+      const d = rq.result;
+      d.createObjectStore('rolls', { keyPath: 'id' });
+      const ps = d.createObjectStore('photos', { keyPath: 'id' });
+      ps.createIndex('rollId', 'rollId', { unique: false });
+    };
+    rq.onsuccess = () => { db = rq.result; res(db); };
+    rq.onerror = () => rej(rq.error);
+  });
+}
+function store(name, mode) { return db.transaction(name, mode).objectStore(name); }
+function reqP(rq) { return new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); }); }
+const dbPut = (s, v) => reqP(store(s, 'readwrite').put(v));
+const dbGet = (s, k) => reqP(store(s, 'readonly').get(k));
+const dbAll = s => reqP(store(s, 'readonly').getAll());
+const dbDel = (s, k) => reqP(store(s, 'readwrite').delete(k));
+const dbClear = s => reqP(store(s, 'readwrite').clear());
+async function photosOfRoll(rollId) {
+  const all = await reqP(store('photos', 'readonly').index('rollId').getAll(rollId));
+  return all.sort((a, b) => a.index - b.index);
+}
+
+/* ---------- film processing (deterministic per roll seed) ---------- */
+const procCache = new Map(); // photo.id -> canvas (processed, drawing not included)
+function leakIndexOf(roll) { return 1 + Math.floor(mulberry32(roll.seed)() * 8); }
+async function processedCanvas(photo) {
+  if (procCache.has(photo.id)) return procCache.get(photo.id);
+  const roll = photo.rollId ? await dbGet('rolls', photo.rollId) : null;
+  const seed = roll ? roll.seed : hashStr(photo.id);
+  const bmp = await createImageBitmap(photo.blob);
+  const W = bmp.width, H = bmp.height;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  // peripheral softness: blurred base + sharp center (fixed-focus lens)
+  const blurCv = document.createElement('canvas'); blurCv.width = W; blurCv.height = H;
+  const bctx = blurCv.getContext('2d'); bctx.filter = 'blur(' + Math.max(3, W / 220) + 'px)'; bctx.drawImage(bmp, 0, 0);
+  ctx.drawImage(blurCv, 0, 0);
+  const mask = document.createElement('canvas'); mask.width = W; mask.height = H;
+  const mctx = mask.getContext('2d');
+  const mg = mctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.18, W / 2, H / 2, Math.max(W, H) * 0.62);
+  mg.addColorStop(0, 'rgba(0,0,0,1)'); mg.addColorStop(0.75, 'rgba(0,0,0,0.92)'); mg.addColorStop(1, 'rgba(0,0,0,0)');
+  mctx.fillStyle = mg; mctx.fillRect(0, 0, W, H);
+  mctx.globalCompositeOperation = 'source-in'; mctx.drawImage(bmp, 0, 0);
+  ctx.drawImage(mask, 0, 0);
+  bmp.close();
+  // color grade: warm shift, saturation, contrast (fixed recipe)
+  const img = ctx.getImageData(0, 0, W, H); const px = img.data;
+  const sat = 1.14, con = 1.07, warm = 10;
+  for (let i = 0; i < px.length; i += 4) {
+    let r = px[i], g = px[i + 1], b = px[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    r = lum + (r - lum) * sat; g = lum + (g - lum) * sat; b = lum + (b - lum) * sat;
+    r = (r - 128) * con + 128 + warm; g = (g - 128) * con + 128 + warm * 0.35; b = (b - 128) * con + 128 - warm * 0.8;
+    px[i] = r; px[i + 1] = g; px[i + 2] = b;
+  }
+  ctx.putImageData(img, 0, 0);
+  // flash: hard light, bright center with fast falloff
+  if (photo.flashUsed) {
+    const fg = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.72);
+    fg.addColorStop(0, 'rgba(255,250,235,0.20)'); fg.addColorStop(0.55, 'rgba(255,250,235,0.05)'); fg.addColorStop(1, 'rgba(0,0,10,0.22)');
+    ctx.fillStyle = fg; ctx.fillRect(0, 0, W, H);
+  }
+  // grain (seeded)
+  const rng = mulberry32(seed ^ Math.imul(photo.index, 7919));
+  const gw = Math.ceil(W / 2), gh = Math.ceil(H / 2);
+  const grain = document.createElement('canvas'); grain.width = gw; grain.height = gh;
+  const gctx = grain.getContext('2d'); const gimg = gctx.createImageData(gw, gh);
+  for (let i = 0; i < gimg.data.length; i += 4) { const v = Math.floor(rng() * 255); gimg.data[i] = gimg.data[i + 1] = gimg.data[i + 2] = v; gimg.data[i + 3] = 255; }
+  gctx.putImageData(gimg, 0, 0);
+  ctx.save(); ctx.globalAlpha = 0.08; ctx.globalCompositeOperation = 'overlay'; ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(grain, 0, 0, W, H); ctx.restore();
+  // light leak on one frame per roll
+  if (roll && photo.index === leakIndexOf(roll)) {
+    const lg = ctx.createLinearGradient(W * 0.72, 0, W, 0);
+    lg.addColorStop(0, 'rgba(255,110,30,0)'); lg.addColorStop(1, 'rgba(255,130,40,0.38)');
+    ctx.save(); ctx.globalCompositeOperation = 'screen'; ctx.fillStyle = lg; ctx.fillRect(0, 0, W, H); ctx.restore();
+  }
+  // strong vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.36, W / 2, H / 2, Math.max(W, H) * 0.78);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.52)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  procCache.set(photo.id, cv);
+  return cv;
+}
+async function exportBlob(photo) {
+  const cv = await processedCanvas(photo);
+  const out = document.createElement('canvas'); out.width = cv.width; out.height = cv.height;
+  const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
+  if (photo.drawingBlob) {
+    const d = await createImageBitmap(photo.drawingBlob);
+    ctx.drawImage(d, 0, 0, out.width, out.height); d.close();
+  }
+  return new Promise(res => out.toBlob(res, 'image/jpeg', 0.92));
+}
+async function shareOrDownload(photos, zipName) {
+  const files = [];
+  for (const p of photos) {
+    const b = await exportBlob(p);
+    files.push(new File([b], fileStamp(p.capturedAt) + '.jpg', { type: 'image/jpeg' }));
+  }
+  if (files.length && navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  if (files.length === 1) { download(files[0], files[0].name); return; }
+  const zip = await zipBlob(files.map((f, i) => ({ name: f.name, blob: f, time: photos[i].capturedAt })));
+  download(zip, zipName || ('eight-camera_' + fileStamp(Date.now()) + '.zip'));
+}
+
+/* ---------- app state ---------- */
+let currentRoll = null;
+let viewStack = ['camera'];
+let photoCtx = { list: [], idx: 0, rollId: null };
+const VIEW_MS = () => settings.testMode ? 60 * 1000 : 7 * 24 * 3600 * 1000;
+
+async function getOrCreateShootingRoll() {
+  const rolls = await dbAll('rolls');
+  let r = rolls.find(x => x.state === 'shooting');
+  if (!r) {
+    r = { id: uid(), state: 'shooting', createdAt: Date.now(), completedAt: null, developAt: null, seed: (Math.random() * 0xFFFFFFFF) >>> 0, shotCount: 0 };
+    await dbPut('rolls', r);
+  }
+  return r;
+}
+async function cleanupExpired() {
+  const now = Date.now(); const rolls = await dbAll('rolls');
+  for (const r of rolls) {
+    if ((r.state === 'ready' || r.state === 'developed') && r.developAt && now - r.developAt > VIEW_MS()) {
+      const photos = await photosOfRoll(r.id);
+      for (const p of photos) {
+        if (p.favorite) { p.rollId = null; await dbPut('photos', p); procCache.delete(p.id); }
+        else await dbDel('photos', p.id);
+      }
+      await dbDel('rolls', r.id);
+    }
+  }
+}
+async function todayCount() {
+  const photos = await dbAll('photos');
+  const tk = dayKey(Date.now());
+  let n = photos.filter(p => dayKey(p.capturedAt) === tk).length;
+  if (settings.dayBase.date === tk) n = Math.max(0, n - settings.dayBase.count);
+  return n;
+}
+
+/* ---------- view switching ---------- */
+function showView(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  $('#view-' + name).classList.add('active');
+}
+function go(name) { viewStack.push(name); showView(name); }
+function back() {
+  viewStack.pop();
+  const top = viewStack[viewStack.length - 1] || 'camera';
+  showView(top);
+  if (top === 'camera') updateCounters();
+  if (top === 'album') renderAlbum();
+  if (top === 'roll') renderRoll(currentRollId);
+  if (top === 'board') renderBoard();
+}
+document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', back));
+
+/* ---------- confirm dialog ---------- */
+let confirmCb = null;
+function askConfirm(msg, yesLabel, cb) {
+  $('#confirmMsg').textContent = msg;
+  $('#btnConfirmYes').textContent = yesLabel || '削除';
+  confirmCb = cb; $('#confirmDlg').classList.remove('hidden');
+}
+$('#btnConfirmNo').addEventListener('click', () => { $('#confirmDlg').classList.add('hidden'); confirmCb = null; });
+$('#btnConfirmYes').addEventListener('click', () => { $('#confirmDlg').classList.add('hidden'); if (confirmCb) confirmCb(); confirmCb = null; });
+
+/* ---------- camera ---------- */
+const video = $('#finder');
+let stream = null, capturing = false, audioCtx = null;
+async function startCamera() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
+    video.srcObject = stream;
+    $('#camError').classList.add('hidden');
+  } catch (e) {
+    $('#camError').classList.remove('hidden');
+  }
+}
+$('#btnCamRetry').addEventListener('click', startCamera);
+function shutterSound() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const t = audioCtx.currentTime;
+    [0, 0.07].forEach((off, i) => {
+      const len = audioCtx.sampleRate * 0.03;
+      const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let j = 0; j < len; j++) d[j] = (Math.random() * 2 - 1) * (1 - j / len);
+      const src = audioCtx.createBufferSource(); src.buffer = buf;
+      const f = audioCtx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = i ? 900 : 1800;
+      const g = audioCtx.createGain(); g.gain.value = 0.5;
+      src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start(t + off);
+    });
+    if (navigator.vibrate) navigator.vibrate(12);
+  } catch (e) {}
+}
+function frameBrightness() {
+  const c = document.createElement('canvas'); c.width = 32; c.height = 24;
+  const x = c.getContext('2d'); x.drawImage(video, 0, 0, 32, 24);
+  const d = x.getImageData(0, 0, 32, 24).data; let s = 0;
+  for (let i = 0; i < d.length; i += 4) s += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  return s / (d.length / 4);
+}
+async function setTorch(on) {
+  try {
+    const track = stream && stream.getVideoTracks()[0];
+    if (track && track.getCapabilities && track.getCapabilities().torch) {
+      await track.applyConstraints({ advanced: [{ torch: on }] }); return true;
+    }
+  } catch (e) {}
+  return false;
+}
+async function capture() {
+  if (capturing || !stream || !currentRoll) return;
+  const tc = await todayCount();
+  if (tc >= 24 || currentRoll.shotCount >= 8) { updateCounters(); return; }
+  capturing = true; $('#shutterBtn').disabled = true;
+  try {
+    let useFlash = settings.flash === 'on';
+    if (settings.flash === 'auto') useFlash = frameBrightness() < 55;
+    let torchOn = false;
+    if (useFlash) { torchOn = await setTorch(true); if (torchOn) await new Promise(r => setTimeout(r, 380)); }
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
+    if (sh > vh) { sh = vh; sw = vh * targetAR; }
+    const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+    const scale = Math.min(1, 1600 / Math.max(sw, sh));
+    const W = Math.round(sw * scale), H = Math.round(sh * scale);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    if (useFlash && !torchOn) ctx.filter = 'brightness(1.32) contrast(1.03)';
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+    if (torchOn) await setTorch(false);
+    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
+    const idx = currentRoll.shotCount + 1;
+    const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], favorite: false, flashUsed: useFlash };
+    await dbPut('photos', photo);
+    currentRoll.shotCount = idx;
+    shutterSound();
+    const bo = $('#blackout'); bo.classList.add('on'); setTimeout(() => bo.classList.remove('on'), 110);
+    if (idx >= 8) {
+      currentRoll.state = 'ready';
+      currentRoll.completedAt = photo.capturedAt;
+      currentRoll.developAt = photo.capturedAt;
+      await dbPut('rolls', currentRoll);
+      currentRoll = await getOrCreateShootingRoll();
+    } else {
+      await dbPut('rolls', currentRoll);
+    }
+  } finally {
+    capturing = false; $('#shutterBtn').disabled = false; updateCounters(true);
+  }
+}
+$('#shutterBtn').addEventListener('click', capture);
+async function updateCounters(pop) {
+  if (!currentRoll) return;
+  const remain = 8 - currentRoll.shotCount;
+  const el = $('#remainCount');
+  el.textContent = remain;
+  if (pop) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
+  const left = 24 - await todayCount();
+  $('#todayRemain').textContent = '今日 あと' + Math.max(0, left);
+  $('#shutterBtn').disabled = left <= 0 || capturing;
+}
+const FLASH_LABELS = { on: 'オン', off: 'オフ', auto: 'オート' };
+function renderFlash() {
+  $('#flashLabel').textContent = FLASH_LABELS[settings.flash];
+  $('#btnFlash').classList.toggle('off', settings.flash === 'off');
+}
+$('#btnFlash').addEventListener('click', () => {
+  settings.flash = settings.flash === 'auto' ? 'on' : settings.flash === 'on' ? 'off' : 'auto';
+  saveSettings(); renderFlash();
+});
+$('#btnNoticeClose').addEventListener('click', () => { settings.seen = true; saveSettings(); $('#firstNotice').classList.add('hidden'); });
+
+/* ---------- album ---------- */
+let currentRollId = null;
+$('#btnAlbum').addEventListener('click', () => { go('album'); renderAlbum(); });
+$('#btnBoard').addEventListener('click', () => { go('board'); renderBoard(); });
+function daysLeft(roll) {
+  const ms = roll.developAt + VIEW_MS() - Date.now();
+  return Math.max(0, Math.ceil(ms / (24 * 3600 * 1000)));
+}
+async function renderAlbum() {
+  const list = $('#rollList'); list.innerHTML = '';
+  const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
+    .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
+  if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません</p>'; return; }
+  for (const r of rolls) {
+    const card = document.createElement('button'); card.type = 'button'; card.className = 'roll-card';
+    if (r.state === 'ready') {
+      card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
+      card.addEventListener('click', async () => {
+        r.state = 'developed'; await dbPut('rolls', r);
+        currentRollId = r.id; go('roll'); renderRoll(r.id);
+      });
+    } else {
+      const photos = await photosOfRoll(r.id);
+      const cover = photos[0] ? await processedCanvas(photos[0]) : null;
+      const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
+      card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
+      card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
+    }
+    list.appendChild(card);
+  }
+}
+
+/* ---------- roll grid ---------- */
+let gridCols = 3, selecting = false; const selected = new Set();
+$('#btnSelectMode').addEventListener('click', () => {
+  selecting = !selecting; selected.clear();
+  $('#btnSelectMode').textContent = selecting ? '完了' : '選択';
+  $('#grid').classList.toggle('selecting', selecting);
+  $('#selBar').classList.toggle('hidden', !selecting);
+  renderGridSelection();
+});
+async function renderRoll(rollId) {
+  const roll = await dbGet('rolls', rollId); if (!roll) { back(); return; }
+  $('#rollTitle').textContent = fmtDate(roll.developAt);
+  $('#rollMeta').textContent = 'あと' + daysLeft(roll) + '日';
+  selecting = false; selected.clear();
+  $('#btnSelectMode').textContent = '選択';
+  $('#grid').classList.remove('selecting'); $('#selBar').classList.add('hidden');
+  const photos = await photosOfRoll(rollId);
+  const grid = $('#grid'); grid.innerHTML = '';
+  grid.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
+  for (const p of photos) {
+    const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
+    const cv = await processedCanvas(p);
+    const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
+    cell.appendChild(img);
+    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '♥'; cell.appendChild(h); }
+    const chk = document.createElement('span'); chk.className = 'check'; chk.textContent = '✓'; cell.appendChild(chk);
+    cell.addEventListener('click', () => {
+      if (selecting) {
+        selected.has(p.id) ? selected.delete(p.id) : selected.add(p.id);
+        renderGridSelection();
+      } else {
+        openPhoto(photos, photos.indexOf(p), rollId);
+      }
+    });
+    grid.appendChild(cell);
+  }
+}
+function renderGridSelection() {
+  document.querySelectorAll('#grid .cell').forEach(c => c.classList.toggle('sel', selected.has(c.dataset.id)));
+  $('#selCount').textContent = selected.size ? selected.size + '枚' : '';
+}
+async function selectedPhotos() {
+  const photos = await photosOfRoll(currentRollId);
+  return photos.filter(p => selected.has(p.id));
+}
+$('#btnSelShare').addEventListener('click', async () => { const ps = await selectedPhotos(); if (ps.length) shareOrDownload(ps); });
+$('#btnSelZip').addEventListener('click', async () => {
+  const ps = await selectedPhotos(); if (!ps.length) return;
+  const entries = [];
+  for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
+  download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
+});
+$('#btnSelFav').addEventListener('click', async () => {
+  const ps = await selectedPhotos();
+  const turnOn = ps.some(p => !p.favorite);
+  for (const p of ps) { p.favorite = turnOn; await dbPut('photos', p); }
+  renderRoll(currentRollId);
+});
+$('#btnRollZip').addEventListener('click', async () => {
+  const ps = await photosOfRoll(currentRollId); if (!ps.length) return;
+  const entries = [];
+  for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
+  download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
+});
+/* grid pinch: change column count */
+(() => {
+  const grid = $('#grid'); const ptrs = new Map(); let startDist = 0, startCols = 3;
+  grid.addEventListener('pointerdown', e => { ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (ptrs.size === 2) { const a = [...ptrs.values()]; startDist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y); startCols = gridCols; } });
+  grid.addEventListener('pointermove', e => {
+    if (!ptrs.has(e.pointerId)) return;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 2 && startDist > 0) {
+      const a = [...ptrs.values()]; const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
+      const cols = Math.min(5, Math.max(2, Math.round(startCols * startDist / Math.max(40, d))));
+      if (cols !== gridCols) { gridCols = cols; grid.style.gridTemplateColumns = 'repeat(' + cols + ',1fr)'; }
+    }
+  });
+  const up = e => { ptrs.delete(e.pointerId); if (ptrs.size < 2) startDist = 0; };
+  grid.addEventListener('pointerup', up); grid.addEventListener('pointercancel', up);
+})();
+
+/* ---------- photo viewer ---------- */
+const stage = $('#photoStage'), photoImg = $('#photoImg');
+let pv = { scale: 1, tx: 0, ty: 0 };
+function applyPv() { photoImg.style.transform = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; }
+async function openPhoto(list, idx, rollId) {
+  photoCtx = { list, idx, rollId };
+  go('photo'); await showPhoto();
+}
+async function showPhoto() {
+  const p = photoCtx.list[photoCtx.idx]; if (!p) return;
+  const cv = await processedCanvas(p);
+  const out = document.createElement('canvas'); out.width = cv.width; out.height = cv.height;
+  const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
+  if (p.drawingBlob) { const d = await createImageBitmap(p.drawingBlob); ctx.drawImage(d, 0, 0, out.width, out.height); d.close(); }
+  photoImg.src = out.toDataURL('image/jpeg', 0.92);
+  pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
+  $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
+  $('#btnFav').classList.toggle('on', !!p.favorite);
+}
+function stepPhoto(d) {
+  const n = photoCtx.idx + d;
+  if (n < 0 || n >= photoCtx.list.length) return;
+  photoCtx.idx = n; showPhoto();
+}
+$('#btnFav').addEventListener('click', async () => {
+  const p = photoCtx.list[photoCtx.idx]; if (!p) return;
+  if (!p.favorite && !p.rollId) return;
+  if (p.favorite && !p.rollId) return; // detached favorite: permanent, cannot unmark
+  p.favorite = !p.favorite; await dbPut('photos', p);
+  $('#btnFav').classList.toggle('on', p.favorite);
+});
+$('#btnShare').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) shareOrDownload([p]); });
+$('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) openDraw(p); });
+(() => {
+  const ptrs = new Map(); let startDist = 0, startScale = 1, lastTap = 0, downX = 0, downY = 0, moved = false;
+  stage.addEventListener('pointerdown', e => {
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 1) { downX = e.clientX; downY = e.clientY; moved = false; }
+    if (ptrs.size === 2) { const a = [...ptrs.values()]; startDist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y); startScale = pv.scale; }
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!ptrs.has(e.pointerId)) return;
+    const prev = ptrs.get(e.pointerId);
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) > 8) moved = true;
+    if (ptrs.size === 2 && startDist > 0) {
+      const a = [...ptrs.values()]; const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
+      pv.scale = Math.min(4, Math.max(1, startScale * d / startDist)); applyPv();
+    } else if (ptrs.size === 1 && pv.scale > 1) {
+      pv.tx += dx; pv.ty += dy; applyPv();
+    }
+  });
+  stage.addEventListener('pointerup', e => {
+    ptrs.delete(e.pointerId);
+    if (ptrs.size) return;
+    const now = Date.now();
+    if (now - lastTap < 300 && pv.scale === 1) { pv.scale = 2.5; applyPv(); lastTap = 0; return; }
+    if (now - lastTap < 300 && pv.scale > 1) { pv = { scale: 1, tx: 0, ty: 0 }; applyPv(); lastTap = 0; return; }
+    lastTap = now;
+    if (!moved) return;
+    const dx = e.clientX - downX, dy = e.clientY - downY;
+    if (pv.scale === 1) {
+      if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.4) { back(); return; }
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) stepPhoto(dx < 0 ? 1 : -1);
+    }
+  });
+  stage.addEventListener('pointercancel', e => ptrs.delete(e.pointerId));
+})();
+
+/* ---------- cork board ---------- */
+async function renderBoard() {
+  const board = $('#boardGrid'); board.innerHTML = '';
+  const favs = (await dbAll('photos')).filter(p => p.favorite).sort((a, b) => b.capturedAt - a.capturedAt);
+  if (!favs.length) { board.innerHTML = '<p class="empty-note">お気に入りはまだありません</p>'; return; }
+  for (const p of favs) {
+    const cv = await processedCanvas(p);
+    const el = document.createElement('div'); el.className = 'print';
+    const ang = (mulberry32(hashStr(p.id))() * 10 - 5).toFixed(2);
+    el.style.transform = 'rotate(' + ang + 'deg)';
+    const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
+    el.appendChild(img);
+    el.addEventListener('click', () => openPhoto(favs, favs.indexOf(p), null));
+    board.appendChild(el);
+  }
+}
+
+/* ---------- drawing ---------- */
+const PEN_COLORS = ['#1c1c1e', '#ffffff', '#e53935', '#1e5eff', '#ffd60a', '#2ecc71'];
+const PEN_WIDTHS = [10, 20, 36]; // px at 1600px-wide canvas
+let drawPhoto = null, strokes = [], penColor = PEN_COLORS[0], penWidthIdx = 1, curStroke = null;
+const drawCv = $('#drawCanvas'), drawCtx = drawCv.getContext('2d');
+const colorRow = $('#colorRow');
+PEN_COLORS.forEach((c, i) => {
+  const b = document.createElement('button'); b.type = 'button';
+  b.style.background = c; if (i === 0) b.classList.add('on');
+  b.setAttribute('aria-label', '色' + (i + 1));
+  b.addEventListener('click', () => { penColor = c; colorRow.querySelectorAll('button').forEach(x => x.classList.remove('on')); b.classList.add('on'); });
+  colorRow.appendChild(b);
+});
+document.querySelectorAll('#widthRow button').forEach(b => b.addEventListener('click', () => {
+  penWidthIdx = +b.dataset.w;
+  document.querySelectorAll('#widthRow button').forEach(x => x.classList.remove('on')); b.classList.add('on');
+}));
+async function openDraw(photo) {
+  drawPhoto = photo;
+  const cv = await processedCanvas(photo);
+  const base = $('#baseCanvas'); base.width = cv.width; base.height = cv.height;
+  base.getContext('2d').drawImage(cv, 0, 0);
+  drawCv.width = cv.width; drawCv.height = cv.height;
+  const stageEl = document.querySelector('.draw-stage');
+  stageEl.style.aspectRatio = cv.width + ' / ' + cv.height;
+  strokes = JSON.parse(JSON.stringify(photo.strokes || []));
+  redrawStrokes();
+  go('draw');
+}
+function strokePath(ctx, s) {
+  const n = s.points.length; if (n < 2) return;
+  const base = PEN_WIDTHS[s.w];
+  for (let pass = 0; pass < 2; pass++) {
+    ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.globalAlpha = pass === 0 ? 0.13 : 0.92;
+    for (let i = 1; i < n; i++) {
+      const a = s.points[i - 1], b = s.points[i];
+      const taperIn = Math.min(1, i / 6), taperOut = Math.min(1, (n - i) / 6);
+      const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
+      ctx.lineWidth = Math.max(0.6, base * b.w * taper * (pass === 0 ? 1.7 : 1));
+      ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
+      ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function redrawStrokes() {
+  drawCtx.clearRect(0, 0, drawCv.width, drawCv.height);
+  for (const s of strokes) strokePath(drawCtx, s);
+}
+function canvasPos(e) {
+  const r = drawCv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+}
+(() => {
+  let last = null, lastT = 0;
+  drawCv.addEventListener('pointerdown', e => {
+    e.preventDefault(); drawCv.setPointerCapture(e.pointerId);
+    const p = canvasPos(e);
+    curStroke = { color: penColor, w: penWidthIdx, points: [{ x: p.x, y: p.y, w: 0.3 }] };
+    strokes.push(curStroke); last = p; lastT = performance.now();
+  });
+  drawCv.addEventListener('pointermove', e => {
+    if (!curStroke) return;
+    const p = canvasPos(e);
+    const now = performance.now();
+    const dist = Math.hypot(p.x - last.x, p.y - last.y) * drawCv.width;
+    if (dist < 3) return;
+    const dt = Math.max(1, now - lastT);
+    const speed = dist / dt; // px per ms
+    let f = Math.min(1.25, Math.max(0.3, 1.35 - speed * 0.55));
+    if (e.pressure && e.pressure > 0) f *= 0.45 + e.pressure * 0.9;
+    const prevW = curStroke.points[curStroke.points.length - 1].w;
+    const w = prevW + (f - prevW) * 0.45;
+    curStroke.points.push({ x: p.x, y: p.y, w });
+    // draw only the new segment for low latency
+    strokePath(drawCtx, { color: curStroke.color, w: curStroke.w, points: curStroke.points.slice(Math.max(0, curStroke.points.length - 3)) });
+    last = p; lastT = now;
+  });
+  const end = () => { curStroke = null; redrawStrokes(); };
+  drawCv.addEventListener('pointerup', end);
+  drawCv.addEventListener('pointercancel', end);
+})();
+$('#btnUndo').addEventListener('click', () => { strokes.pop(); redrawStrokes(); });
+$('#btnClear').addEventListener('click', () => askConfirm('描いたものをすべて消しますか？', '全消し', () => { strokes = []; redrawStrokes(); }));
+$('#btnDrawCancel').addEventListener('click', back);
+$('#btnDrawDone').addEventListener('click', async () => {
+  if (!drawPhoto) return;
+  drawPhoto.strokes = strokes;
+  drawPhoto.drawingBlob = strokes.length ? await new Promise(r => drawCv.toBlob(r, 'image/png')) : null;
+  await dbPut('photos', drawPhoto);
+  const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
+  if (inList) { inList.strokes = drawPhoto.strokes; inList.drawingBlob = drawPhoto.drawingBlob; }
+  back(); showPhoto();
+});
+
+/* ---------- settings sheet ---------- */
+const sheet = $('#sheetSettings');
+let deferredInstall = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
+$('#btnSettings').addEventListener('click', () => { renderSettings(); sheet.classList.remove('hidden'); });
+sheet.querySelector('.sheet-backdrop').addEventListener('click', () => sheet.classList.add('hidden'));
+function isStandalone() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone; }
+async function renderSettings() {
+  $('#installRow').classList.toggle('hidden', isStandalone());
+  $('#installGuide').classList.add('hidden');
+  $('#testRow').classList.toggle('hidden', !settings.testUnlocked);
+  $('#chkTestMode').checked = !!settings.testMode;
+  const list = $('#rollDeleteList'); list.innerHTML = '';
+  const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
+    .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
+  if (!rolls.length) list.innerHTML = '<p class="test-note">現像済みのロールはありません</p>';
+  for (const r of rolls) {
+    const row = document.createElement('div'); row.className = 'roll-del-row';
+    row.innerHTML = '<span>' + fmtDate(r.developAt) + ' のロール</span>';
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = '削除';
+    b.addEventListener('click', () => askConfirm(fmtDate(r.developAt) + ' のロールを削除しますか？', '削除', async () => {
+      const photos = await photosOfRoll(r.id);
+      for (const p of photos) await dbDel('photos', p.id);
+      await dbDel('rolls', r.id); renderSettings();
+    }));
+    row.appendChild(b); list.appendChild(row);
+  }
+}
+$('#btnInstall').addEventListener('click', async () => {
+  if (deferredInstall) { deferredInstall.prompt(); deferredInstall = null; }
+  else $('#installGuide').classList.remove('hidden');
+});
+$('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; saveSettings(); });
+$('#btnDayReset').addEventListener('click', async () => {
+  const photos = await dbAll('photos');
+  const tk = dayKey(Date.now());
+  settings.dayBase = { date: tk, count: photos.filter(p => dayKey(p.capturedAt) === tk).length };
+  saveSettings(); updateCounters();
+});
+$('#btnWipe').addEventListener('click', () => askConfirm('すべての写真とロールを削除しますか？', '削除', async () => {
+  await dbClear('photos'); await dbClear('rolls'); procCache.clear();
+  currentRoll = await getOrCreateShootingRoll();
+  sheet.classList.add('hidden'); updateCounters();
+}));
+/* hidden test mode: 5 taps on version within 1s */
+(() => {
+  let taps = [];
+  $('#versionLabel').addEventListener('click', () => {
+    const now = Date.now();
+    taps = taps.filter(t => now - t < 1000); taps.push(now);
+    if (taps.length >= 5) {
+      taps = [];
+      settings.testUnlocked = !settings.testUnlocked;
+      if (!settings.testUnlocked) settings.testMode = false;
+      saveSettings(); renderSettings();
+    }
+  });
+})();
+
+/* ---------- double-tap zoom guard ---------- */
+(() => {
+  let lastEnd = 0, pinchUntil = 0;
+  document.addEventListener('touchstart', e => { if (e.touches.length > 1) pinchUntil = Date.now() + 400; }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (e.target.closest && e.target.closest('[data-noguard]')) return;
+    if (e.target.closest && e.target.closest('input,textarea,select')) return;
+    const now = Date.now();
+    if (now < pinchUntil) return;
+    if (now - lastEnd < 300) e.preventDefault();
+    lastEnd = now;
+  }, { passive: false });
+})();
+
+/* ---------- PWA ---------- */
+if ('serviceWorker' in navigator) {
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloaded) return; reloaded = true; location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+/* ---------- init ---------- */
+(async function init() {
+  $('#versionLabel').textContent = '8カメラ ' + APP_VERSION;
+  await openDB();
+  await cleanupExpired();
+  currentRoll = await getOrCreateShootingRoll();
+  renderFlash();
+  if (!settings.seen) $('#firstNotice').classList.remove('hidden');
+  await updateCounters();
+  showView('camera');
+  startCamera();
+  if (location.hash === '#selftest') runSelfTest();
+})();
+
+/* ---------- self test (verification only, #selftest) ---------- */
+async function runSelfTest() {
+  const out = [];
+  const log = m => { out.push(m); document.title = out.join(' | '); console.log('[selftest]', m); };
+  try {
+    for (let i = 0; i < 40 && !stream; i++) await new Promise(r => setTimeout(r, 250));
+    log(stream ? 'camera-ok' : 'camera-ng');
+    for (let i = 0; i < 8; i++) { await capture(); await new Promise(r => setTimeout(r, 120)); }
+    const rolls = await dbAll('rolls');
+    const ready = rolls.find(r => r.state === 'ready');
+    log('rolls:' + rolls.map(r => r.state + '(' + r.shotCount + ')').join(','));
+    if (ready) {
+      ready.state = 'developed'; await dbPut('rolls', ready);
+      const photos = await photosOfRoll(ready.id);
+      log('photos:' + photos.length);
+      const b1 = await exportBlob(photos[0]);
+      const b2 = await exportBlob(photos[0]);
+      log('export:' + b1.size + '/' + b2.size + (b1.size === b2.size ? ':same' : ':diff'));
+      photos[0].strokes = [{ color: '#e53935', w: 1, points: [{ x: 0.2, y: 0.2, w: 0.4 }, { x: 0.5, y: 0.5, w: 1 }, { x: 0.8, y: 0.3, w: 0.4 }] }];
+      photos[0].favorite = true;
+      await dbPut('photos', photos[0]);
+      const b3 = await exportBlob(photos[0]);
+      log('fav-saved export:' + b3.size);
+      const zip = await zipBlob([{ name: 'a.jpg', blob: b1, time: Date.now() }]);
+      log('zip:' + zip.size + ':' + (await zip.slice(0, 2).text()));
+      log('today:' + await todayCount());
+      currentRollId = ready.id; go('roll'); await renderRoll(ready.id);
+      log('grid-rendered');
+    }
+    log('DONE');
+  } catch (e) { log('ERROR:' + (e && e.message)); }
+  const pre = document.createElement('pre'); pre.id = 'selftest-out'; pre.textContent = out.join('\n');
+  document.body.appendChild(pre);
+}
