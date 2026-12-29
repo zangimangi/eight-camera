@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.3';
+const APP_VERSION = '0.1.4';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -807,18 +807,20 @@ async function renderBoard() {
 }
 
 /* ---------- drawing ---------- */
-const PEN_COLORS = ['#1c1c1e', '#ffffff', '#e53935', '#1e5eff', '#ffd60a', '#2ecc71'];
 const PEN_WIDTHS = [10, 20, 36]; // px at 1600px-wide canvas
-let drawPhoto = null, strokes = [], penColor = PEN_COLORS[0], penWidthIdx = 1, curStroke = null;
+let drawPhoto = null, strokes = [], redoStack = [], penColor = '#1c1c1e', penWidthIdx = 1, curStroke = null;
 const drawCv = $('#drawCanvas'), drawCtx = drawCv.getContext('2d');
-const colorRow = $('#colorRow');
-PEN_COLORS.forEach((c, i) => {
-  const b = document.createElement('button'); b.type = 'button';
-  b.style.background = c; if (i === 0) b.classList.add('on');
-  b.setAttribute('aria-label', '色' + (i + 1));
-  b.addEventListener('click', () => { penColor = c; colorRow.querySelectorAll('button').forEach(x => x.classList.remove('on')); b.classList.add('on'); });
-  colorRow.appendChild(b);
-});
+/* color picker: any color via the OS picker; the swatch shows the current color */
+const colorInput = $('#penColor'), colorSwatch = $('#colorSwatch');
+function syncSwatch() { colorSwatch.style.background = penColor; }
+colorInput.addEventListener('input', () => { penColor = colorInput.value; syncSwatch(); });
+colorInput.addEventListener('change', () => { penColor = colorInput.value; syncSwatch(); });
+syncSwatch();
+/* undo / redo (stroke units) */
+function updateUndoRedo() {
+  $('#btnUndo').disabled = !strokes.length;
+  $('#btnRedo').disabled = !redoStack.length;
+}
 document.querySelectorAll('#widthRow button').forEach(b => b.addEventListener('click', () => {
   penWidthIdx = +b.dataset.w;
   document.querySelectorAll('#widthRow button').forEach(x => x.classList.remove('on')); b.classList.add('on');
@@ -832,24 +834,31 @@ async function openDraw(photo) {
   const stageEl = document.querySelector('.draw-stage');
   stageEl.style.aspectRatio = cv.width + ' / ' + cv.height;
   strokes = JSON.parse(JSON.stringify(photo.strokes || []));
+  redoStack = [];
+  resetDrawView();
   redrawStrokes();
+  updateUndoRedo();
   go('draw');
 }
 function strokePath(ctx, s) {
   const n = s.points.length; if (n < 2) return;
   const base = PEN_WIDTHS[s.w];
-  for (let pass = 0; pass < 2; pass++) {
-    ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    ctx.globalAlpha = pass === 0 ? 0.13 : 0.92;
+  ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const seg = (widthMul, alpha) => {
+    ctx.globalAlpha = alpha;
     for (let i = 1; i < n; i++) {
       const a = s.points[i - 1], b = s.points[i];
       const taperIn = Math.min(1, i / 6), taperOut = Math.min(1, (n - i) / 6);
       const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
-      ctx.lineWidth = Math.max(0.6, base * b.w * taper * (pass === 0 ? 1.7 : 1));
+      ctx.lineWidth = Math.max(0.6, base * b.w * taper * widthMul);
       ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
       ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
     }
-  }
+  };
+  /* bleed kept to a bare hint (alpha 0.05, +25% width) so handwriting stays legible;
+     the main pass is fully opaque and crisp */
+  seg(1.25, 0.05);
+  seg(1, 1);
   ctx.globalAlpha = 1;
 }
 function redrawStrokes() {
@@ -860,16 +869,67 @@ function canvasPos(e) {
   const r = drawCv.getBoundingClientRect();
   return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
 }
+/* zoom/pan is a pure display transform on both canvases; strokes are stored in
+   photo coordinates, so line position/width never depend on the zoom state */
+const drawView = { scale: 1, tx: 0, ty: 0 };
+function applyDrawView() {
+  const t = 'translate(-50%,-50%) translate(' + drawView.tx + 'px,' + drawView.ty + 'px) scale(' + drawView.scale + ')';
+  drawCv.style.transform = t;
+  $('#baseCanvas').style.transform = t;
+}
+function resetDrawView() { drawView.scale = 1; drawView.tx = 0; drawView.ty = 0; applyDrawView(); }
+function clampDrawPan() {
+  const st = drawCv.parentElement;
+  const mx = st.clientWidth, my = st.clientHeight;
+  drawView.tx = Math.max(-mx, Math.min(mx, drawView.tx));
+  drawView.ty = Math.max(-my, Math.min(my, drawView.ty));
+}
 (() => {
   let last = null, lastT = 0;
+  const ptrs = new Map(); // pointerId -> {x, y} in client coords
+  let pinch = null;       // {d, scale, tx, ty, mx, my} snapshot at pinch start
+  let blocked = false;    // after a pinch, drawing stays off until every pointer is up
+  function startPinch() {
+    /* a second finger means zoom, not drawing: cancel the in-progress stroke
+       (it never enters the undo history) and switch to pinch mode */
+    if (curStroke) {
+      if (strokes[strokes.length - 1] === curStroke) strokes.pop();
+      curStroke = null;
+      redrawStrokes(); updateUndoRedo();
+    }
+    blocked = true;
+    const a = [...ptrs.values()];
+    pinch = {
+      d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y),
+      scale: drawView.scale, tx: drawView.tx, ty: drawView.ty,
+      mx: (a[0].x + a[1].x) / 2, my: (a[0].y + a[1].y) / 2
+    };
+  }
   drawCv.addEventListener('pointerdown', e => {
-    e.preventDefault(); drawCv.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    try { drawCv.setPointerCapture(e.pointerId); } catch (err) {}
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 2) { startPinch(); return; }
+    if (ptrs.size > 2 || blocked) return;
     const p = canvasPos(e);
     curStroke = { color: penColor, w: penWidthIdx, points: [{ x: p.x, y: p.y, w: 0.3 }] };
     strokes.push(curStroke); last = p; lastT = performance.now();
   });
   drawCv.addEventListener('pointermove', e => {
-    if (!curStroke) return;
+    if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && ptrs.size >= 2) {
+      /* pinch: zoom around the moving midpoint; two-finger drag pans. never draws */
+      const a = [...ptrs.values()];
+      const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
+      const mx = (a[0].x + a[1].x) / 2, my = (a[0].y + a[1].y) / 2;
+      if (pinch.d > 0) drawView.scale = Math.min(4, Math.max(1, pinch.scale * d / pinch.d));
+      drawView.tx = pinch.tx + (mx - pinch.mx);
+      drawView.ty = pinch.ty + (my - pinch.my);
+      if (drawView.scale === 1) { drawView.tx = 0; drawView.ty = 0; }
+      clampDrawPan(); applyDrawView();
+      return;
+    }
+    if (!curStroke || blocked) return;
     const p = canvasPos(e);
     const now = performance.now();
     const dist = Math.hypot(p.x - last.x, p.y - last.y) * drawCv.width;
@@ -885,12 +945,30 @@ function canvasPos(e) {
     strokePath(drawCtx, { color: curStroke.color, w: curStroke.w, points: curStroke.points.slice(Math.max(0, curStroke.points.length - 3)) });
     last = p; lastT = now;
   });
-  const end = () => { curStroke = null; redrawStrokes(); };
-  drawCv.addEventListener('pointerup', end);
-  drawCv.addEventListener('pointercancel', end);
+  const endPointer = e => {
+    ptrs.delete(e.pointerId);
+    if (pinch && ptrs.size < 2) pinch = null;
+    if (ptrs.size) return; // a finger is still down: its motion must not draw
+    blocked = false;
+    if (curStroke) {
+      /* stroke committed: a new stroke invalidates the redo history */
+      curStroke = null;
+      redoStack = [];
+      redrawStrokes(); updateUndoRedo();
+    }
+  };
+  drawCv.addEventListener('pointerup', endPointer);
+  drawCv.addEventListener('pointercancel', endPointer);
 })();
-$('#btnUndo').addEventListener('click', () => { strokes.pop(); redrawStrokes(); });
-$('#btnClear').addEventListener('click', () => askConfirm('描いたものをすべて消しますか？', '全消し', () => { strokes = []; redrawStrokes(); }));
+$('#btnUndo').addEventListener('click', () => {
+  if (!strokes.length) return;
+  redoStack.push(strokes.pop()); redrawStrokes(); updateUndoRedo();
+});
+$('#btnRedo').addEventListener('click', () => {
+  if (!redoStack.length) return;
+  strokes.push(redoStack.pop()); redrawStrokes(); updateUndoRedo();
+});
+$('#btnClear').addEventListener('click', () => askConfirm('描いたものをすべて消しますか？', '全消し', () => { strokes = []; redoStack = []; redrawStrokes(); updateUndoRedo(); }));
 $('#btnDrawCancel').addEventListener('click', back);
 $('#btnDrawDone').addEventListener('click', async () => {
   if (!drawPhoto) return;

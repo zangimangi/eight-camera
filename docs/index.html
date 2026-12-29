@@ -8,7 +8,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 
@@ -116,13 +116,21 @@
     <canvas id="drawCanvas" width="1600" height="1067"></canvas>
   </div>
   <div class="draw-tools">
-    <div id="colorRow" class="color-row"></div>
+    <label class="color-pick" data-noguard aria-label="ペンの色">
+      <input id="penColor" type="color" value="#1c1c1e">
+      <span id="colorSwatch" class="color-swatch"></span>
+    </label>
     <div id="widthRow" class="width-row">
       <button type="button" data-w="0" aria-label="細い"><span class="wdot" style="width:6px;height:6px"></span></button>
       <button type="button" data-w="1" class="on" aria-label="中"><span class="wdot" style="width:11px;height:11px"></span></button>
       <button type="button" data-w="2" aria-label="太い"><span class="wdot" style="width:17px;height:17px"></span></button>
     </div>
-    <button id="btnUndo" class="tool-btn" type="button">1画もどす</button>
+    <button id="btnUndo" class="tool-btn icon-btn" type="button" aria-label="もどす" disabled>
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62C8.79 10.54 10.54 10 12.5 10c2.48 0 4.5 2.02 4.5 4.5S14.98 19 12.5 19c-1.35 0-2.6-.6-3.46-1.54L6.6 19.92C8.18 21.03 10.27 21.5 12.5 21.5c4.14 0 7.5-3.36 7.5-7.5S16.64 8 12.5 8z" fill="currentColor"/></svg>
+    </button>
+    <button id="btnRedo" class="tool-btn icon-btn" type="button" aria-label="やり直し" disabled>
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62C8.79 10.54 10.54 10 12.5 10c2.48 0 4.5 2.02 4.5 4.5S14.98 19 12.5 19c-1.35 0-2.6-.6-3.46-1.54L6.6 19.92C8.18 21.03 10.27 21.5 12.5 21.5c4.14 0 7.5-3.36 7.5-7.5S16.64 8 12.5 8z" fill="currentColor" transform="translate(24 0) scale(-1 1)"/></svg>
+    </button>
     <button id="btnClear" class="tool-btn" type="button">全消し</button>
   </div>
 </section>
@@ -166,7 +174,7 @@
       <p class="test-note">閲覧期限が1分になります</p>
     </div>
     <div class="sheet-row version-row">
-      <span id="versionLabel" data-noguard>8カメラ 0.1.3</span>
+      <span id="versionLabel" data-noguard>8カメラ 0.1.4</span>
     </div>
   </div>
 </div>
@@ -182,6 +190,6 @@
   </div>
 </div>
 
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>
