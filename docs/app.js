@@ -1,5 +1,6 @@
 'use strict';
-const APP_VERSION = '0.1.9';
+const APP_VERSION = '0.1.10';
+const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -199,7 +200,9 @@ async function filmStripBlob(photos) {
   }
   return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
 }
-async function shareOrDownload(photos, zipName) {
+function setBusy(on) { $('#busy').classList.toggle('hidden', !on); }
+async function shareOrDownload(photos, zipName) { setBusy(true); try { await shareOrDownloadInner(photos, zipName); } finally { setBusy(false); } }
+async function shareOrDownloadInner(photos, zipName) {
   const files = [];
   const usedNames = new Set();
   for (const p of photos) {
@@ -221,6 +224,7 @@ async function shareOrDownload(photos, zipName) {
 let currentRoll = null;
 let viewStack = ['camera'];
 let photoCtx = { list: [], idx: 0, rollId: null };
+let lastCellRect = null, pendingZoom = false;
 const VIEW_MS = () => settings.testMode ? 60 * 1000 : 7 * 24 * 3600 * 1000;
 
 async function getOrCreateShootingRoll() {
@@ -254,12 +258,15 @@ async function todayCount() {
 }
 
 /* ---------- view switching ---------- */
+let navDir = 'fwd';
 function showView(name) {
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  $('#view-' + name).classList.add('active');
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active', 'anim-fwd', 'anim-back', 'anim-scale', 'anim-fade'));
+  const el = $('#view-' + name);
+  el.classList.add('active', name === 'board' ? 'anim-scale' : navDir === 'back' ? 'anim-back' : name === 'camera' ? 'anim-fade' : 'anim-fwd');
 }
-function go(name) { viewStack.push(name); showView(name); }
+function go(name) { navDir = 'fwd'; viewStack.push(name); showView(name); }
 function back() {
+  navDir = 'back';
   viewStack.pop();
   const top = viewStack[viewStack.length - 1] || 'camera';
   showView(top);
@@ -277,14 +284,15 @@ function askConfirm(msg, yesLabel, cb, detail) {
   const det = $('#confirmDetail');
   if (det) { if (detail) { det.textContent = detail; det.classList.remove('hidden'); } else { det.textContent = ''; det.classList.add('hidden'); } }
   $('#btnConfirmYes').textContent = yesLabel || '削除';
-  confirmCb = cb; $('#confirmDlg').classList.remove('hidden');
+  confirmCb = cb; const d = $('#confirmDlg'); d.classList.remove('hidden', 'closing');
 }
-$('#btnConfirmNo').addEventListener('click', () => { $('#confirmDlg').classList.add('hidden'); confirmCb = null; });
-$('#btnConfirmYes').addEventListener('click', () => { $('#confirmDlg').classList.add('hidden'); if (confirmCb) confirmCb(); confirmCb = null; });
+function closeDlg() { const d = $('#confirmDlg'); if (d.classList.contains('hidden')) return; d.classList.add('closing'); setTimeout(() => { d.classList.add('hidden'); d.classList.remove('closing'); }, REDUCED ? 0 : 170); }
+$('#btnConfirmNo').addEventListener('click', () => { closeDlg(); confirmCb = null; });
+$('#btnConfirmYes').addEventListener('click', () => { closeDlg(); if (confirmCb) confirmCb(); confirmCb = null; });
 
 /* ---------- camera ---------- */
 const video = $('#finder');
-let stream = null, capturing = false, audioCtx = null;
+let stream = null, capturing = false, audioCtx = null, rollJustCompleted = false;
 async function startCamera() {
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
@@ -313,9 +321,9 @@ async function startCamera() {
 }
 $('#btnCamRetry').addEventListener('click', startCamera);
 let toastTimer = null;
-function showCamMsg(msg) {
+function showCamMsg(msg, isErr) {
   const t = $('#camToast');
-  t.textContent = msg; t.classList.remove('hidden');
+  t.textContent = msg; t.classList.remove('hidden', 'shake'); void t.offsetWidth; if (isErr) t.classList.add('shake');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add('hidden'), settings.testMode ? 6000 : 2800);
 }
@@ -430,7 +438,7 @@ async function savePhoto(blob, useFlash) {
   const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], favorite: false, flashUsed: useFlash };
   await dbPut('photos', photo);
   currentRoll.shotCount = idx;
-  if (idx >= 8) {
+  if (idx >= 8) { rollJustCompleted = true;
     currentRoll.state = 'ready';
     currentRoll.completedAt = photo.capturedAt;
     currentRoll.developAt = photo.capturedAt;
@@ -456,7 +464,7 @@ async function capture() {
       frameOk = await waitForFrame(2600);
     }
     if (!frameOk) {
-      showCamMsg('カメラの準備ができていません');
+      showCamMsg('カメラの準備ができていません', true);
       diag('frame timeout: ' + videoDiag());
       return;
     }
@@ -487,7 +495,7 @@ async function capture() {
       cv = drawOnce();
       if (isBlankCanvas(cv)) {
         if (torchOn) await setTorch(false);
-        showCamMsg('撮影に失敗しました');
+        showCamMsg('撮影に失敗しました', true);
         diag('blank frame after retry: ' + videoDiag());
         return;
       }
@@ -495,10 +503,10 @@ async function capture() {
     if (torchOn) await setTorch(false);
     let blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
     if (!blob) { await new Promise(r => setTimeout(r, 200)); blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85)); }
-    if (!blob) { showCamMsg('撮影に失敗しました'); diag('toBlob returned null: ' + videoDiag()); return; }
+    if (!blob) { showCamMsg('撮影に失敗しました', true); diag('toBlob returned null: ' + videoDiag()); return; }
     await savePhoto(blob, useFlash);
   } catch (e) {
-    showCamMsg('撮影に失敗しました');
+    showCamMsg('撮影に失敗しました', true);
     diag('capture failed: ' + videoDiag(e));
   } finally {
     capturing = false; $('#shutterBtn').disabled = false; updateCounters(true);
@@ -550,11 +558,11 @@ $('#fileCapture').addEventListener('change', async e => {
     if (bmp.close) bmp.close();
     let blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
     if (!blob) { await new Promise(r => setTimeout(r, 200)); blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85)); }
-    if (!blob) { showCamMsg('撮影に失敗しました'); diag('file capture: toBlob returned null'); return; }
+    if (!blob) { showCamMsg('撮影に失敗しました', true); diag('file capture: toBlob returned null'); return; }
     await savePhoto(blob, false);
     pressFeedback();
   } catch (e) {
-    showCamMsg('撮影に失敗しました');
+    showCamMsg('撮影に失敗しました', true);
     diag('file capture error: ' + (e && e.name) + ' ' + (e && e.message));
   } finally {
     capturing = false; updateCounters(true);
@@ -565,7 +573,15 @@ async function updateCounters(pop) {
   const remain = 8 - currentRoll.shotCount;
   const el = $('#remainCount');
   el.textContent = remain;
+  el.classList.toggle('last', remain === 1);
   if (pop) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
+  if (rollJustCompleted) {
+    rollJustCompleted = false;
+    const cw = document.querySelector('.counter-window');
+    cw.classList.remove('complete'); void cw.offsetWidth; cw.classList.add('complete');
+    setTimeout(() => cw.classList.remove('complete'), 1200);
+    showCamMsg('ロールが完成しました');
+  }
   const left = 24 - await todayCount();
   $('#todayRemain').textContent = '今日 あと' + Math.max(0, left);
   $('#shutterBtn').disabled = left <= 0 || capturing;
@@ -578,6 +594,7 @@ function renderFlash() {
 $('#btnFlash').addEventListener('click', () => {
   settings.flash = settings.flash === 'auto' ? 'on' : settings.flash === 'on' ? 'off' : 'auto';
   saveSettings(); renderFlash();
+  const fb = $('#btnFlash'); fb.classList.remove('pop'); void fb.offsetWidth; fb.classList.add('pop');
 });
 $('#btnNoticeClose').addEventListener('click', () => { settings.seen = true; saveSettings(); $('#firstNotice').classList.add('hidden'); });
 
@@ -594,13 +611,16 @@ async function renderAlbum() {
   const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
     .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
   if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; return; }
+  let cardIdx = 0;
   for (const r of rolls) {
     const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
+    card.style.animationDelay = Math.min(cardIdx++ * 45, 270) + 'ms';
     if (r.state === 'ready') {
       card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
       card.addEventListener('click', async () => {
-        r.state = 'developed'; await dbPut('rolls', r);
-        currentRollId = r.id; go('roll'); renderRoll(r.id);
+        const openRoll = async () => { r.state = 'developed'; await dbPut('rolls', r); currentRollId = r.id; go('roll'); renderRoll(r.id); };
+        if (REDUCED || card.classList.contains('opening')) { openRoll(); return; }
+        card.classList.add('opening'); setTimeout(openRoll, 440); /* unseal演出; a second tap skips it */
       });
     } else {
       const photos = await photosOfRoll(r.id);
@@ -633,10 +653,12 @@ async function renderRoll(rollId) {
   $('#btnSelectMode').textContent = '選択';
   $('#grid').classList.remove('selecting'); $('#selBar').classList.add('hidden');
   const photos = await photosOfRoll(rollId);
+  let cellIdx = 0;
   const grid = $('#grid'); grid.innerHTML = '';
   grid.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
   for (const p of photos) {
     const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
+    cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
     const cv = await processedCanvas(p);
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
     cell.appendChild(img);
@@ -647,6 +669,7 @@ async function renderRoll(rollId) {
         selected.has(p.id) ? selected.delete(p.id) : selected.add(p.id);
         renderGridSelection();
       } else {
+        lastCellRect = cell.getBoundingClientRect();
         openPhoto(photos, photos.indexOf(p), rollId);
       }
     });
@@ -663,10 +686,11 @@ async function selectedPhotos() {
 }
 $('#btnSelShare').addEventListener('click', async () => { const ps = await selectedPhotos(); if (ps.length) shareOrDownload(ps); });
 $('#btnSelZip').addEventListener('click', async () => {
-  const ps = await selectedPhotos(); if (!ps.length) return;
+  const ps = await selectedPhotos(); if (!ps.length) return; setBusy(true); try {
   const entries = [];
   for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
+  } finally { setBusy(false); }
 });
 $('#btnSelFav').addEventListener('click', async () => {
   const ps = await selectedPhotos();
@@ -675,10 +699,11 @@ $('#btnSelFav').addEventListener('click', async () => {
   renderRoll(currentRollId);
 });
 $('#btnRollZip').addEventListener('click', async () => {
-  const ps = await photosOfRoll(currentRollId); if (!ps.length) return;
+  const ps = await photosOfRoll(currentRollId); if (!ps.length) return; setBusy(true); try {
   const entries = [];
   for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
+  } finally { setBusy(false); }
 });
 /* ---------- roll sharing (opened rolls only) ---------- */
 let shareRollId = null;
@@ -687,9 +712,10 @@ async function openShareSheet(rollId) {
   shareRollId = rollId;
   const ps = await photosOfRoll(rollId);
   $('#btnShareFiles').textContent = ps.length + '枚をそのまま共有';
-  shareSheet.classList.remove('hidden');
+  shareSheet.classList.remove('hidden', 'closing');
 }
-function closeShareSheet() { shareSheet.classList.add('hidden'); }
+function closeWrap(wrap) { if (wrap.classList.contains('hidden')) return; wrap.classList.add('closing'); setTimeout(() => { wrap.classList.add('hidden'); wrap.classList.remove('closing'); }, REDUCED ? 0 : 250); }
+function closeShareSheet() { closeWrap(shareSheet); }
 shareSheet.querySelector('.sheet-backdrop').addEventListener('click', closeShareSheet);
 $('#btnRollShare').addEventListener('click', () => openShareSheet(currentRollId));
 $('#btnShareFiles').addEventListener('click', async () => {
@@ -732,6 +758,7 @@ let pv = { scale: 1, tx: 0, ty: 0 };
 function applyPv() { photoImg.style.transform = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; }
 async function openPhoto(list, idx, rollId) {
   photoCtx = { list, idx, rollId };
+  pendingZoom = !!lastCellRect;
   $('#view-photo').classList.remove('ui-hide');
   go('photo'); await showPhoto();
 }
@@ -743,6 +770,7 @@ async function showPhoto() {
   if (p.drawingBlob) { const d = await createImageBitmap(p.drawingBlob); ctx.drawImage(d, 0, 0, out.width, out.height); d.close(); }
   photoImg.src = out.toDataURL('image/jpeg', 0.92);
   photoImg.classList.remove('swap'); void photoImg.offsetWidth; photoImg.classList.add('swap');
+  if (pendingZoom) { pendingZoom = false; photoImg.classList.remove('zoom-in'); void photoImg.offsetWidth; photoImg.classList.add('zoom-in'); }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
   $('#btnFav').classList.toggle('on', !!p.favorite);
@@ -800,6 +828,9 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
       pv.scale = Math.min(4, Math.max(1, startScale * d / startDist)); applyPv();
     } else if (ptrs.size === 1 && pv.scale > 1) {
       pv.tx += dx; pv.ty += dy; applyPv();
+    } else if (ptrs.size === 1 && pv.scale === 1 && moved) {
+      /* swipe follows the finger (with resistance); the neighbour slides in on release via stepPhoto */
+      pv.tx = (e.clientX - downX) * 0.5; pv.ty = (e.clientY - downY) * 0.22; applyPv();
     }
   });
   stage.addEventListener('pointerup', e => {
@@ -807,6 +838,7 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
     if (ptrs.size) return;
     /* no double-tap zoom (v0.1.9): a second quick tap does nothing here;
        zoom is pinch only, handled in pointermove above */
+    if (pv.scale === 1 && (pv.tx || pv.ty)) { pv.tx = 0; pv.ty = 0; photoImg.classList.add('snap'); applyPv(); setTimeout(() => photoImg.classList.remove('snap'), 240); }
     if (!moved) return;
     const dx = e.clientX - downX, dy = e.clientY - downY;
     if (pv.scale === 1) {
@@ -828,12 +860,17 @@ async function renderBoard() {
     const rngB = mulberry32(hashStr(p.id));
     const ang = (rngB() * 5.2 - 2.6).toFixed(2);
     const oy = Math.round(rngB() * 10 - 5);
-    el.style.transform = 'rotate(' + ang + 'deg) translateY(' + oy + 'px)';
+    el.style.setProperty('--rot', ang + 'deg');
+    el.style.setProperty('--oy', oy + 'px');
+    el.style.setProperty('--d', Math.min(favs.indexOf(p) * 60, 360) + 'ms');
     el.style.marginTop = (rngB() * 6).toFixed(1) + 'px';
     el.style.boxShadow = (-ang * 0.9).toFixed(1) + 'px 9px 18px rgba(62,38,8,.30), 0 1px 1px rgba(62,38,8,.20)';
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
     el.appendChild(img);
-    el.addEventListener('click', () => openPhoto(favs, favs.indexOf(p), null));
+    let liftTimer = null;
+    el.addEventListener('pointerdown', () => { liftTimer = setTimeout(() => el.classList.add('lifted'), 320); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => { clearTimeout(liftTimer); el.classList.remove('lifted'); }));
+    el.addEventListener('click', () => { lastCellRect = el.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
     board.appendChild(el);
   }
 }
@@ -1010,14 +1047,16 @@ $('#btnDrawDone').addEventListener('click', async () => {
   const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
   if (inList) { inList.strokes = drawPhoto.strokes; inList.drawingBlob = drawPhoto.drawingBlob; }
   back(); showPhoto();
+  const sc = $('#saveCheck'); sc.classList.remove('hidden'); sc.classList.remove('show'); void sc.offsetWidth; sc.classList.add('show');
+  setTimeout(() => sc.classList.add('hidden'), 950);
 });
 
 /* ---------- settings sheet ---------- */
 const sheet = $('#sheetSettings');
 let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
-$('#btnSettings').addEventListener('click', () => { renderSettings(); sheet.classList.remove('hidden'); });
-sheet.querySelector('.sheet-backdrop').addEventListener('click', () => sheet.classList.add('hidden'));
+$('#btnSettings').addEventListener('click', () => { renderSettings(); sheet.classList.remove('hidden', 'closing'); });
+sheet.querySelector('.sheet-backdrop').addEventListener('click', () => closeWrap(sheet));
 async function updateStorageInfo() {
   const el = $('#storageInfo'); if (!el) return;
   try {
@@ -1099,7 +1138,7 @@ $('#btnWipe').addEventListener('click', async () => {
   askConfirm('すべての写真とロールを削除しますか？', 'すべて削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
   currentRoll = await getOrCreateShootingRoll();
-  sheet.classList.add('hidden'); updateCounters();
+  closeWrap(sheet); updateCounters();
   }, detail);
 });
 /* hidden test mode: 5 taps on version within 1s */

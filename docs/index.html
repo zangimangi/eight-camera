@@ -8,7 +8,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 
@@ -86,6 +86,7 @@
     <h1 id="photoTitle"></h1>
     <span></span>
   </header>
+  <div id="saveCheck" class="hidden" aria-hidden="true">✓</div>
   <div class="photo-bar">
     <button id="btnFav" type="button" aria-label="お気に入り">
       <svg viewBox="0 0 24 24" width="24" height="24"><path id="favPath" d="M12 21s-7.5-4.9-10-9.3C.4 8.6 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.4 5c3.4 0 5.3 3.6 3.6 6.7C19.5 16.1 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="1.7" transform="scale(0.92) translate(1,0)"/></svg>
@@ -192,7 +193,7 @@
       </div>
     </div>
     <div class="sheet-row version-row">
-      <span id="versionLabel" data-noguard>8カメラ 0.1.9</span>
+      <span id="versionLabel" data-noguard>8カメラ 0.1.10</span>
     </div>
   </div>
 </div>
@@ -208,6 +209,7 @@
   </div>
 </div>
 
-<script src="app.js?v=10"></script>
+<div id="busy" class="hidden"><div class="busy-spin"></div></div>
+<script src="app.js?v=11"></script>
 </body>
 </html>
