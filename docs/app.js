@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.2';
+const APP_VERSION = '0.1.3';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -302,10 +302,10 @@ async function startCamera() {
       video.addEventListener('loadedmetadata', () => { video.play().catch(() => {}); }, { once: true });
     }
     $('#camError').classList.add('hidden');
-    diag('camera started');
+    diag('camera started: ' + videoDiag());
   } catch (e) {
     $('#camError').classList.remove('hidden');
-    diag('getUserMedia failed: ' + (e && e.name) + ' ' + (e && e.message));
+    diag('getUserMedia failed: ' + videoDiag(e));
   }
 }
 $('#btnCamRetry').addEventListener('click', startCamera);
@@ -326,13 +326,58 @@ function diag(msg) {
   el.textContent = diagLines.join('\n');
   el.classList.remove('hidden');
 }
-async function waitFrame(timeoutMs) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < timeoutMs) {
-    if (video.readyState >= 2 && video.videoWidth > 0) return true;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  return video.readyState >= 2 && video.videoWidth > 0;
+/* frame-arrival wait: loadeddata/canplay events + requestVideoFrameCallback when present,
+   otherwise polling for videoWidth>0 AND currentTime actually advancing.
+   Never fails on an instant readyState check alone. */
+function waitForFrame(timeoutMs) {
+  return new Promise(resolve => {
+    let done = false, rvfcId = null, poll = null, to = null;
+    const cleanup = () => {
+      video.removeEventListener('loadeddata', onEvent);
+      video.removeEventListener('canplay', onEvent);
+      if (rvfcId !== null && video.cancelVideoFrameCallback) { try { video.cancelVideoFrameCallback(rvfcId); } catch (e) {} }
+      if (poll) clearInterval(poll);
+      if (to) clearTimeout(to);
+    };
+    const finish = ok => { if (done) return; done = true; cleanup(); resolve(ok); };
+    const hasFrame = () => video.videoWidth > 0 && video.readyState >= 2;
+    function onEvent() { if (hasFrame() && typeof video.requestVideoFrameCallback !== 'function') finish(true); }
+    video.addEventListener('loadeddata', onEvent);
+    video.addEventListener('canplay', onEvent);
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      rvfcId = video.requestVideoFrameCallback(() => { if (video.videoWidth > 0) finish(true); });
+    }
+    let lastT = -1, progressed = 0;
+    poll = setInterval(() => {
+      if (!hasFrame()) return;
+      if (video.currentTime !== lastT) { progressed++; lastT = video.currentTime; if (progressed >= 2) finish(true); }
+    }, 120);
+    to = setTimeout(() => finish(hasFrame()), timeoutMs);
+    if (hasFrame() && video.currentTime > 0) { /* already playing: the poll/rvfc path will confirm */ }
+  });
+}
+/* video/track state snapshot for test-mode diagnostics */
+function videoDiag(e) {
+  const t = stream && stream.getVideoTracks && stream.getVideoTracks()[0];
+  return 'readyState=' + video.readyState + ' video=' + video.videoWidth + 'x' + video.videoHeight +
+    ' paused=' + video.paused + ' currentTime=' + video.currentTime.toFixed(2) +
+    ' track=' + (t ? ('readyState=' + t.readyState + ' muted=' + t.muted + ' enabled=' + t.enabled) : 'none') +
+    (e ? ' error=' + (e && e.name) + ': ' + (e && e.message) : '');
+}
+/* blank-frame check: a captured canvas that is one flat color means no real frame was drawn */
+function isBlankCanvas(cv) {
+  try {
+    const s = document.createElement('canvas'); s.width = 16; s.height = 12;
+    const x = s.getContext('2d'); x.drawImage(cv, 0, 0, 16, 12);
+    const d = x.getImageData(0, 0, 16, 12).data;
+    let mn = 255, mx = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (lum < mn) mn = lum;
+      if (lum > mx) mx = lum;
+    }
+    return (mx - mn) < 2;
+  } catch (e) { return false; }
 }
 function shutterSound() {
   try {
@@ -396,36 +441,58 @@ async function capture() {
     const tc = await todayCount();
     if (tc >= 24) { showCamMsg('今日はもう撮れません'); return; }
     if (currentRoll.shotCount >= 8) { return; }
-    if (!await waitFrame(1800)) {
-      /* frame not arrived yet: try to (re)start playback once, then wait again */
-      try { await video.play(); } catch (e) {}
-      if (!await waitFrame(1800)) {
-        showCamMsg('カメラの準備ができていません');
-        diag('frame timeout: readyState=' + video.readyState + ' videoWidth=' + video.videoWidth);
-        return;
-      }
+    /* restart playback inside the shutter flow, then wait for real frames (events / rVFC / currentTime progress) */
+    try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
+    let frameOk = await waitForFrame(2600);
+    if (!frameOk) {
+      try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
+      frameOk = await waitForFrame(2600);
+    }
+    if (!frameOk) {
+      showCamMsg('カメラの準備ができていません');
+      diag('frame timeout: ' + videoDiag());
+      return;
     }
     let useFlash = settings.flash === 'on';
     if (settings.flash === 'auto') useFlash = frameBrightness() < 55;
     let torchOn = false;
     if (useFlash) { torchOn = await setTorch(true); if (torchOn) await new Promise(r => setTimeout(r, 380)); }
-    const vw = video.videoWidth, vh = video.videoHeight;
-    const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
-    if (sh > vh) { sh = vh; sw = vh * targetAR; }
-    const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
-    const scale = Math.min(1, 1600 / Math.max(sw, sh));
-    const W = Math.round(sw * scale), H = Math.round(sh * scale);
-    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-    const ctx = cv.getContext('2d');
-    if (useFlash && !torchOn) ctx.filter = 'brightness(1.32) contrast(1.03)';
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+    const drawOnce = () => {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
+      if (sh > vh) { sh = vh; sw = vh * targetAR; }
+      const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+      const scale = Math.min(1, 1600 / Math.max(sw, sh));
+      const W = Math.round(sw * scale), H = Math.round(sh * scale);
+      const c = document.createElement('canvas'); c.width = W; c.height = H;
+      const x = c.getContext('2d');
+      if (useFlash && !torchOn) x.filter = 'brightness(1.32) contrast(1.03)';
+      x.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+      return c;
+    };
+    let cv = drawOnce();
+    if (isBlankCanvas(cv)) {
+      /* drawn frame was flat/empty: wait for the next real frame and retry once */
+      diag('blank frame, retrying: ' + videoDiag());
+      await new Promise(r => setTimeout(r, 350));
+      try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
+      await waitForFrame(1200);
+      cv = drawOnce();
+      if (isBlankCanvas(cv)) {
+        if (torchOn) await setTorch(false);
+        showCamMsg('撮影に失敗しました');
+        diag('blank frame after retry: ' + videoDiag());
+        return;
+      }
+    }
     if (torchOn) await setTorch(false);
-    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
-    if (!blob) { showCamMsg('撮影に失敗しました'); return; }
+    let blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob) { await new Promise(r => setTimeout(r, 200)); blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85)); }
+    if (!blob) { showCamMsg('撮影に失敗しました'); diag('toBlob returned null: ' + videoDiag()); return; }
     await savePhoto(blob, useFlash);
   } catch (e) {
     showCamMsg('撮影に失敗しました');
-    diag('capture error: ' + (e && e.name) + ' ' + (e && e.message));
+    diag('capture failed: ' + videoDiag(e));
   } finally {
     capturing = false; $('#shutterBtn').disabled = false; updateCounters(true);
   }
@@ -439,6 +506,8 @@ function shutterTrigger() {
   lastTrigger = now;
   diag('shutter pressed');
   pressFeedback();
+  /* iOS plays back most reliably when play() is called inside the user-gesture flow */
+  try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
   capture();
 }
 $('#shutterBtn').addEventListener('pointerup', shutterTrigger);
@@ -472,8 +541,9 @@ $('#fileCapture').addEventListener('change', async e => {
     const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
     cv.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, W, H);
     if (bmp.close) bmp.close();
-    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
-    if (!blob) { showCamMsg('撮影に失敗しました'); return; }
+    let blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob) { await new Promise(r => setTimeout(r, 200)); blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85)); }
+    if (!blob) { showCamMsg('撮影に失敗しました'); diag('file capture: toBlob returned null'); return; }
     await savePhoto(blob, false);
     pressFeedback();
   } catch (e) {
