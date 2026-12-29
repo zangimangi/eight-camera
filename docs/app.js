@@ -1,11 +1,12 @@
 'use strict';
-const APP_VERSION = '0.1.10';
+const APP_VERSION = '0.1.11';
+const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
 const SET_KEY = 'eight-camera-settings';
-let settings = { flash: 'auto', testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
+let settings = { flash: 'auto', shutterSound: true, testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) {}
 function saveSettings() { try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {} }
 
@@ -181,25 +182,6 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
   ctx.closePath();
 }
-async function filmStripBlob(photos) {
-  const FW = 480, FH = 320, GAP = 18, MX = 36, BAND = 58;
-  const W = MX * 2 + FW * photos.length + GAP * (photos.length - 1);
-  const H = BAND * 2 + FH;
-  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-  const ctx = cv.getContext('2d');
-  ctx.fillStyle = '#0b0b0c'; ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = '#cfcfc8';
-  const hw = 36, hh = 26;
-  for (let x = MX - 4; x + hw <= W - MX + 4; x += 68) {
-    roundRectPath(ctx, x, (BAND - hh) / 2, hw, hh, 6); ctx.fill();
-    roundRectPath(ctx, x, H - BAND + (BAND - hh) / 2, hw, hh, 6); ctx.fill();
-  }
-  for (let i = 0; i < photos.length; i++) {
-    const img = await exportCanvas(photos[i]);
-    ctx.drawImage(img, MX + i * (FW + GAP), BAND, FW, FH);
-  }
-  return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
-}
 function setBusy(on) { $('#busy').classList.toggle('hidden', !on); }
 async function shareOrDownload(photos, zipName) { setBusy(true); try { await shareOrDownloadInner(photos, zipName); } finally { setBusy(false); } }
 async function shareOrDownloadInner(photos, zipName) {
@@ -259,10 +241,12 @@ async function todayCount() {
 
 /* ---------- view switching ---------- */
 let navDir = 'fwd';
+let navLockUntil = 0;
 function showView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active', 'anim-fwd', 'anim-back', 'anim-scale', 'anim-fade'));
   const el = $('#view-' + name);
-  el.classList.add('active', name === 'board' ? 'anim-scale' : navDir === 'back' ? 'anim-back' : name === 'camera' ? 'anim-fade' : 'anim-fwd');
+  el.classList.add('active', navDir === 'back' ? 'anim-back' : name === 'camera' ? 'anim-fade' : 'anim-fwd');
+  navLockUntil = Date.now() + 360; /* swallow repeat swipes while the transition runs */
 }
 function go(name) { navDir = 'fwd'; viewStack.push(name); showView(name); }
 function back() {
@@ -276,6 +260,81 @@ function back() {
   if (top === 'board') renderBoard();
 }
 document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', back));
+
+/* ---------- swipe navigation (v0.1.11) ----------
+   Separation of concerns, so gestures never fight:
+   - Screen-level swipes are tracked ONLY on non-interactive areas (headers,
+     list background, the camera finder) or from the left screen edge
+     (startX <= 28px) for "back" on child screens.
+   - Roll cards own their row-level left swipe (delete) and are excluded here.
+   - The photo viewer and the drawing screen are excluded entirely (viewer
+     photo swipes and drawing/pinch keep priority).
+   - Grid bodies are excluded except for the edge rule (vertical scroll and
+     pinch column changes keep priority).
+   A single-pointer, clearly horizontal gesture (>70px, |dx| > 1.6|dy|) is
+   required, and the nav lock in showView() swallows repeats mid-transition. */
+function anyOverlayOpen() {
+  return !$('#confirmDlg').classList.contains('hidden');
+}
+/* a completed swipe must not also produce a click on whatever it started on */
+let clickSuppressUntil = 0;
+document.addEventListener('click', e => {
+  if (Date.now() < clickSuppressUntil) { e.stopPropagation(); e.preventDefault(); }
+}, true);
+function addSwipeNav(el, opts) {
+  let sx = 0, sy = 0, tracking = false, pid = null;
+  el.addEventListener('pointerdown', e => {
+    if (pid !== null) { tracking = false; return; } /* second finger: pinch, not a swipe */
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (Date.now() < navLockUntil || anyOverlayOpen()) return;
+    const t = e.target;
+    if (opts.exclude && t.closest && t.closest(opts.exclude)) return;
+    sx = e.clientX; sy = e.clientY; pid = e.pointerId;
+    if (opts.edgeOnly && !(sx <= 28 || (t.closest && t.closest('.bar')))) { pid = null; tracking = false; return; }
+    tracking = true;
+  });
+  el.addEventListener('pointerup', e => {
+    if (!tracking || e.pointerId !== pid) { if (e.pointerId === pid) pid = null; return; }
+    tracking = false; pid = null;
+    if (Date.now() < navLockUntil) return;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+    if (dx < 0 && opts.onLeft) { clickSuppressUntil = Date.now() + 400; opts.onLeft(); }
+    if (dx > 0 && opts.onRight) { clickSuppressUntil = Date.now() + 400; opts.onRight(); }
+  });
+  const cancel = e => { if (e.pointerId === pid) { pid = null; tracking = false; } };
+  el.addEventListener('pointercancel', cancel);
+}
+/* camera: swipe left on the finder goes to the album (controls excluded) */
+addSwipeNav($('#view-camera'), {
+  exclude: 'button, .cam-top, .cam-bottom, #firstNotice, #camError, #camToast',
+  onLeft: () => { go('album'); renderAlbum(); }
+});
+/* album: swipe on the header / list background — left to favourites, right back
+   to the camera. Roll cards are excluded: their left swipe is row delete. */
+addSwipeNav($('#view-album'), {
+  exclude: '.roll-card, .swipe-del, button',
+  onLeft: () => { go('board'); renderBoard(); },
+  onRight: () => back()
+});
+/* roll grid: back-swipe from the left edge or the header only (grid body keeps
+   scroll / pinch / tap) */
+addSwipeNav($('#view-roll'), {
+  exclude: 'button, #selBar',
+  edgeOnly: true,
+  onRight: () => back()
+});
+/* favourites: back-swipe from the left edge or the header only */
+addSwipeNav($('#view-board'), {
+  exclude: 'button',
+  edgeOnly: true,
+  onRight: () => back()
+});
+/* settings: right swipe on non-interactive areas goes back */
+addSwipeNav($('#view-settings'), {
+  exclude: 'button, input, label',
+  onRight: () => back()
+});
 
 /* ---------- confirm dialog ---------- */
 let confirmCb = null;
@@ -391,6 +450,9 @@ function isBlankCanvas(cv) {
   } catch (e) { return false; }
 }
 function shutterSound() {
+  /* sound setting (v0.1.11): off means no shutter sound at all; the haptic
+     tick is not a sound and stays */
+  if (settings.shutterSound === false) { if (navigator.vibrate) navigator.vibrate(12); return; }
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     const t = audioCtx.currentTime;
@@ -454,7 +516,7 @@ async function capture() {
   capturing = true; $('#shutterBtn').disabled = true;
   try {
     const tc = await todayCount();
-    if (tc >= 24) { showCamMsg('今日はもう撮れません'); return; }
+    if (tc >= DAY_LIMIT) { showCamMsg('今日はもう撮れません'); return; }
     if (currentRoll.shotCount >= 8) { return; }
     /* restart playback inside the shutter flow, then wait for real frames (events / rVFC / currentTime progress) */
     try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
@@ -531,7 +593,7 @@ $('#shutterBtn').addEventListener('click', shutterTrigger);
 $('#btnFileShot').addEventListener('click', async () => {
   if (!currentRoll) return;
   const tc = await todayCount();
-  if (tc >= 24) { showCamMsg('今日はもう撮れません'); return; }
+  if (tc >= DAY_LIMIT) { showCamMsg('今日はもう撮れません'); return; }
   if (currentRoll.shotCount >= 8) { updateCounters(); return; }
   $('#fileCapture').click();
 });
@@ -540,7 +602,7 @@ $('#fileCapture').addEventListener('change', async e => {
   e.target.value = '';
   if (!file || capturing || !currentRoll) return;
   const tc = await todayCount();
-  if (tc >= 24 || currentRoll.shotCount >= 8) { updateCounters(); return; }
+  if (tc >= DAY_LIMIT || currentRoll.shotCount >= 8) { updateCounters(); return; }
   capturing = true;
   try {
     let bmp = null;
@@ -582,7 +644,7 @@ async function updateCounters(pop) {
     setTimeout(() => cw.classList.remove('complete'), 1200);
     showCamMsg('ロールが完成しました');
   }
-  const left = 24 - await todayCount();
+  const left = DAY_LIMIT - await todayCount();
   $('#todayRemain').textContent = '今日 あと' + Math.max(0, left);
   $('#shutterBtn').disabled = left <= 0 || capturing;
 }
@@ -606,6 +668,76 @@ function daysLeft(roll) {
   const ms = roll.developAt + VIEW_MS() - Date.now();
   return Math.max(0, Math.ceil(ms / (24 * 3600 * 1000)));
 }
+/* Roll deletion that keeps favourites: starred photos are detached from the
+   roll (rollId=null, the same mechanism as expiry cleanup) and stay in the
+   favourites screen; everything else in the roll is deleted. */
+async function deleteRollKeepFavorites(roll) {
+  const photos = await photosOfRoll(roll.id);
+  for (const p of photos) {
+    if (p.favorite) { p.rollId = null; await dbPut('photos', p); procCache.delete(p.id); }
+    else await dbDel('photos', p.id);
+  }
+  await dbDel('rolls', roll.id);
+}
+function confirmDeleteRoll(roll, after) {
+  (async () => {
+    const photos = await photosOfRoll(roll.id);
+    const favN = photos.filter(p => p.favorite).length;
+    const detail = photos.length + '枚の写真を削除します。' +
+      (favN ? 'お気に入り（⭐️）の ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入り（⭐️）にした写真は残ります。') +
+      ' 元に戻せません。';
+    askConfirm(fmtDateTime(roll.developAt) + ' のロールを削除しますか？', '削除', async () => {
+      await deleteRollKeepFavorites(roll);
+      if (after) after();
+    }, detail);
+  })();
+}
+/* Row-level swipe-to-delete on the album list: a left swipe on a roll card
+   reveals the delete action behind it (iOS style). This is deliberately
+   scoped to the card element itself; screen-level swipe navigation on the
+   album view ignores touches that start on a card, so the two never fight. */
+function attachCardSwipe(wrap, card, roll) {
+  const delBtn = wrap.querySelector('.swipe-del');
+  let sx = 0, sy = 0, dx = 0, tracking = false, open = false, suppressClick = false;
+  const DEL_W = 84;
+  const setX = x => { card.style.transform = 'translateX(' + x + 'px)'; };
+  card.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    sx = e.clientX; sy = e.clientY; dx = 0; tracking = true;
+    card.classList.add('swiping');
+  });
+  card.addEventListener('pointermove', e => {
+    if (!tracking) return;
+    const mx = e.clientX - sx, my = e.clientY - sy;
+    if (!dx && Math.abs(my) > 10 && Math.abs(my) > Math.abs(mx)) { tracking = false; card.classList.remove('swiping'); if (!open) setX(0); return; } /* vertical: let the list scroll */
+    dx = mx;
+    const base = open ? -DEL_W : 0;
+    setX(Math.max(-DEL_W, Math.min(0, base + mx)));
+  });
+  const finish = () => {
+    if (!tracking) return;
+    tracking = false; card.classList.remove('swiping');
+    const base = open ? -DEL_W : 0;
+    const finalX = Math.max(-DEL_W, Math.min(0, base + dx));
+    if (!open && finalX < -DEL_W * 0.45) { open = true; setX(-DEL_W); suppressClick = true; }
+    else if (open && finalX > -DEL_W * 0.55) { open = false; setX(0); suppressClick = true; }
+    else { setX(open ? -DEL_W : 0); if (dx) suppressClick = true; }
+    dx = 0;
+  };
+  card.addEventListener('pointerup', finish);
+  card.addEventListener('pointercancel', finish);
+  /* capture on the wrap (an ancestor) runs before the card's own click
+     handlers, so a tap after swiping closes the row instead of navigating */
+  wrap.addEventListener('click', e => {
+    if (e.target === delBtn) return;
+    if (suppressClick) { suppressClick = false; e.stopPropagation(); e.preventDefault(); return; }
+    if (open) { open = false; setX(0); e.stopPropagation(); e.preventDefault(); }
+  }, true);
+  delBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    confirmDeleteRoll(roll, () => renderAlbum());
+  });
+}
 async function renderAlbum() {
   const list = $('#rollList'); list.innerHTML = '';
   const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
@@ -613,8 +745,11 @@ async function renderAlbum() {
   if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; return; }
   let cardIdx = 0;
   for (const r of rolls) {
+    const wrap = document.createElement('div'); wrap.className = 'swipe-wrap';
+    wrap.style.animationDelay = Math.min(cardIdx++ * 45, 270) + 'ms';
+    const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'swipe-del'; delBtn.textContent = '削除';
+    wrap.appendChild(delBtn);
     const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
-    card.style.animationDelay = Math.min(cardIdx++ * 45, 270) + 'ms';
     if (r.state === 'ready') {
       card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
       card.addEventListener('click', async () => {
@@ -628,11 +763,10 @@ async function renderAlbum() {
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
       card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
       card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
-      const sb = document.createElement('button'); sb.type = 'button'; sb.className = 'rc-share'; sb.textContent = '共有';
-      sb.addEventListener('click', e => { e.stopPropagation(); openShareSheet(r.id); });
-      card.appendChild(sb);
     }
-    list.appendChild(card);
+    wrap.appendChild(card);
+    attachCardSwipe(wrap, card, r);
+    list.appendChild(wrap);
   }
 }
 
@@ -662,7 +796,7 @@ async function renderRoll(rollId) {
     const cv = await processedCanvas(p);
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
     cell.appendChild(img);
-    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '♥'; cell.appendChild(h); }
+    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h); }
     const chk = document.createElement('span'); chk.className = 'check'; chk.textContent = '✓'; cell.appendChild(chk);
     cell.addEventListener('click', () => {
       if (selecting) {
@@ -705,36 +839,9 @@ $('#btnRollZip').addEventListener('click', async () => {
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
   } finally { setBusy(false); }
 });
-/* ---------- roll sharing (opened rolls only) ---------- */
-let shareRollId = null;
-const shareSheet = $('#sheetShare');
-async function openShareSheet(rollId) {
-  shareRollId = rollId;
-  const ps = await photosOfRoll(rollId);
-  $('#btnShareFiles').textContent = ps.length + '枚をそのまま共有';
-  shareSheet.classList.remove('hidden', 'closing');
-}
-function closeWrap(wrap) { if (wrap.classList.contains('hidden')) return; wrap.classList.add('closing'); setTimeout(() => { wrap.classList.add('hidden'); wrap.classList.remove('closing'); }, REDUCED ? 0 : 250); }
-function closeShareSheet() { closeWrap(shareSheet); }
-shareSheet.querySelector('.sheet-backdrop').addEventListener('click', closeShareSheet);
-$('#btnRollShare').addEventListener('click', () => openShareSheet(currentRollId));
-$('#btnShareFiles').addEventListener('click', async () => {
-  const id = shareRollId; closeShareSheet();
-  const ps = await photosOfRoll(id);
-  if (ps.length) shareOrDownload(ps); /* Web Share files when available, ZIP download otherwise */
-});
-$('#btnShareStrip').addEventListener('click', async () => {
-  const id = shareRollId; closeShareSheet();
-  const ps = await photosOfRoll(id);
-  if (!ps.length) return;
-  const blob = await filmStripBlob(ps);
-  if (!blob) return;
-  const f = new File([blob], 'eight-camera_film_' + fileStamp(Date.now()) + '.jpg', { type: 'image/jpeg' });
-  if (navigator.canShare && navigator.canShare({ files: [f] })) {
-    try { await navigator.share({ files: [f] }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
-  }
-  download(f, f.name);
-});
+/* sharing entry points (v0.1.11): the roll grid's selection mode (#btnSelShare)
+   and the viewer's single-photo share (#btnShare) only. The old roll-level
+   share button/sheet on the grid screen was removed per user request. */
 /* grid pinch: change column count */
 (() => {
   const grid = $('#grid'); const ptrs = new Map(); let startDist = 0, startCols = 3;
@@ -849,29 +956,22 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
   stage.addEventListener('pointercancel', e => ptrs.delete(e.pointerId));
 })();
 
-/* ---------- cork board ---------- */
+/* ---------- favourites (star grid; same look/feel as the roll grid) ---------- */
 async function renderBoard() {
   const board = $('#boardGrid'); board.innerHTML = '';
+  board.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
   const favs = (await dbAll('photos')).filter(p => p.favorite).sort((a, b) => b.capturedAt - a.capturedAt);
-  if (!favs.length) { board.innerHTML = '<p class="empty-note">お気に入りはまだありません</p>'; return; }
+  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の ⭐️ でお気に入りに追加できます</span></p>'; return; }
+  let cellIdx = 0;
   for (const p of favs) {
     const cv = await processedCanvas(p);
-    const el = document.createElement('div'); el.className = 'print';
-    const rngB = mulberry32(hashStr(p.id));
-    const ang = (rngB() * 5.2 - 2.6).toFixed(2);
-    const oy = Math.round(rngB() * 10 - 5);
-    el.style.setProperty('--rot', ang + 'deg');
-    el.style.setProperty('--oy', oy + 'px');
-    el.style.setProperty('--d', Math.min(favs.indexOf(p) * 60, 360) + 'ms');
-    el.style.marginTop = (rngB() * 6).toFixed(1) + 'px';
-    el.style.boxShadow = (-ang * 0.9).toFixed(1) + 'px 9px 18px rgba(62,38,8,.30), 0 1px 1px rgba(62,38,8,.20)';
+    const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
+    cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
-    el.appendChild(img);
-    let liftTimer = null;
-    el.addEventListener('pointerdown', () => { liftTimer = setTimeout(() => el.classList.add('lifted'), 320); });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => { clearTimeout(liftTimer); el.classList.remove('lifted'); }));
-    el.addEventListener('click', () => { lastCellRect = el.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
-    board.appendChild(el);
+    cell.appendChild(img);
+    const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h);
+    cell.addEventListener('click', () => { lastCellRect = cell.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
+    board.appendChild(cell);
   }
 }
 
@@ -913,22 +1013,17 @@ function strokePath(ctx, s) {
   const n = s.points.length; if (n < 2) return;
   const base = PEN_WIDTHS[s.w];
   ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  const seg = (widthMul, alpha) => {
-    ctx.globalAlpha = alpha;
-    for (let i = 1; i < n; i++) {
-      const a = s.points[i - 1], b = s.points[i];
-      const taperIn = Math.min(1, i / 6), taperOut = Math.min(1, (n - i) / 6);
-      const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
-      ctx.lineWidth = Math.max(0.6, base * b.w * taper * widthMul);
-      ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
-      ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
-    }
-  };
-  /* bleed kept to a bare hint (alpha 0.05, +25% width) so handwriting stays legible;
-     the main pass is fully opaque and crisp */
-  seg(1.25, 0.05);
-  seg(1, 1);
+  /* no bleed (v0.1.11): a single fully opaque, crisp pass only — no halo,
+     no blurred underlay. Taper (entry/exit) and speed/pressure width stay. */
   ctx.globalAlpha = 1;
+  for (let i = 1; i < n; i++) {
+    const a = s.points[i - 1], b = s.points[i];
+    const taperIn = Math.min(1, i / 6), taperOut = Math.min(1, (n - i) / 6);
+    const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
+    ctx.lineWidth = Math.max(0.6, base * b.w * taper);
+    ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
+    ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
+  }
 }
 function redrawStrokes() {
   drawCtx.clearRect(0, 0, drawCv.width, drawCv.height);
@@ -1051,12 +1146,10 @@ $('#btnDrawDone').addEventListener('click', async () => {
   setTimeout(() => sc.classList.add('hidden'), 950);
 });
 
-/* ---------- settings sheet ---------- */
-const sheet = $('#sheetSettings');
+/* ---------- settings (dedicated screen, v0.1.11) ---------- */
 let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
-$('#btnSettings').addEventListener('click', () => { renderSettings(); sheet.classList.remove('hidden', 'closing'); });
-sheet.querySelector('.sheet-backdrop').addEventListener('click', () => closeWrap(sheet));
+$('#btnSettings').addEventListener('click', () => { go('settings'); renderSettings(); });
 async function updateStorageInfo() {
   const el = $('#storageInfo'); if (!el) return;
   try {
@@ -1077,31 +1170,38 @@ async function renderSettings() {
   const devSec = $('#devSection'); if (devSec) devSec.classList.toggle('hidden', !settings.testUnlocked);
   updateStorageInfo();
   $('#chkTestMode').checked = !!settings.testMode;
-  const list = $('#rollDeleteList'); list.innerHTML = '';
-  const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
-    .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
-  if (!rolls.length) list.innerHTML = '<p class="test-note">現像済みのロールはありません</p>';
-  for (const r of rolls) {
-    const row = document.createElement('div'); row.className = 'roll-del-row';
-    row.innerHTML = '<span>' + fmtDateTime(r.developAt) + ' のロール</span>';
-    const b = document.createElement('button'); b.type = 'button'; b.textContent = '削除';
-    b.addEventListener('click', async () => {
-      const photos = await photosOfRoll(r.id);
-      const favN = photos.filter(p => p.favorite).length;
-      const detail = photos.length + '枚の写真を削除します。' + (favN ? ' お気に入り ' + favN + '枚もこのロールから削除されます（コルクボードの永続分は除く）。' : '') + ' 元に戻せません。';
-      askConfirm(fmtDateTime(r.developAt) + ' のロールを削除しますか？', '削除', async () => {
-        for (const p of photos) await dbDel('photos', p.id);
-        await dbDel('rolls', r.id); renderSettings();
-      }, detail);
-    });
-    row.appendChild(b); list.appendChild(row);
-  }
+  const snd = $('#chkShutterSound'); if (snd) snd.checked = settings.shutterSound !== false;
 }
 $('#btnInstall').addEventListener('click', async () => {
   if (deferredInstall) { deferredInstall.prompt(); deferredInstall = null; }
   else $('#installGuide').classList.remove('hidden');
 });
 $('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; if (!settings.testMode) $('#camDiag').classList.add('hidden'); saveSettings(); });
+$('#chkShutterSound').addEventListener('change', e => { settings.shutterSound = e.target.checked; saveSettings(); });
+/* delete everything except favourites: starred photos are detached
+   (rollId=null, same mechanism as expiry cleanup / roll swipe-delete) and
+   stay usable from the favourites screen; all rolls are removed and a
+   fresh shooting roll is created */
+async function deleteNonFavorites() {
+  const photos = await dbAll('photos');
+  for (const p of photos) {
+    if (p.favorite) { if (p.rollId) { p.rollId = null; await dbPut('photos', p); } procCache.delete(p.id); }
+    else await dbDel('photos', p.id);
+  }
+  await dbClear('rolls'); procCache.clear();
+  currentRoll = await getOrCreateShootingRoll();
+}
+$('#btnDeleteNonFav').addEventListener('click', async () => {
+  const allRolls = await dbAll('rolls'); const allPhotos = await dbAll('photos');
+  const favN = allPhotos.filter(p => p.favorite).length;
+  const nonFavN = allPhotos.length - favN;
+  const detail = 'お気に入り（⭐️）以外の写真 ' + nonFavN + '枚とロール ' + allRolls.length + '本を削除します。' +
+    (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') + ' 元に戻せません。';
+  askConfirm('お気に入り以外のデータを削除しますか？', '削除', async () => {
+    await deleteNonFavorites();
+    renderSettings(); updateCounters();
+  }, detail);
+});
 $('#btnDayReset').addEventListener('click', async () => {
   const photos = await dbAll('photos');
   const tk = dayKey(Date.now());
@@ -1138,7 +1238,7 @@ $('#btnWipe').addEventListener('click', async () => {
   askConfirm('すべての写真とロールを削除しますか？', 'すべて削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
   currentRoll = await getOrCreateShootingRoll();
-  closeWrap(sheet); updateCounters();
+  renderSettings(); updateCounters();
   }, detail);
 });
 /* hidden test mode: 5 taps on version within 1s */
@@ -1156,6 +1256,36 @@ $('#btnWipe').addEventListener('click', async () => {
   });
 })();
 
+/* ---------- camera-screen zoom lock (v0.1.11 bug fix, camera only) ----------
+   On the real device, rapid taps on the camera screen still double-tap
+   zoomed: the shutter button was excluded from the global JS guard below
+   (v0.1.1 no-response workaround), and that hole is exactly where rapid
+   taps land. The camera screen has no pinch feature, so it gets the
+   strongest lock, scoped to #view-camera only:
+   - CSS: touch-action:none on the view and all descendants (style.css).
+   - This JS layer covers ALL elements in the view, shutter included:
+     a second touchend within 350ms is preventDefault()ed. The shutter
+     still fires because it triggers on pointerup, which is dispatched
+     before touchend; repeat shots stay governed by shutterTrigger's
+     450ms dedupe and capture()'s in-flight flag, exactly as before.
+   - Multi-touch touchstart is preventDefault()ed (no pinch to protect).
+   - iOS Safari's gesturestart/gesturechange are preventDefault()ed.
+   - dblclick is preventDefault()ed.
+   Other screens keep the v0.1.9 behaviour (pinch stays available). */
+(() => {
+  const cam = $('#view-camera');
+  let lastEnd = 0;
+  cam.addEventListener('touchstart', e => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+  cam.addEventListener('touchend', e => {
+    const now = Date.now();
+    if (now - lastEnd < 350) e.preventDefault();
+    lastEnd = now;
+  }, { passive: false });
+  cam.addEventListener('gesturestart', e => e.preventDefault());
+  cam.addEventListener('gesturechange', e => e.preventDefault());
+  cam.addEventListener('dblclick', e => e.preventDefault());
+})();
+
 /* ---------- double-tap zoom guard (v0.1.9: applies to every screen/element) ----------
    Layer 1 is CSS: `* { touch-action: manipulation }` in style.css covers every
    element including div/span/svg/canvas (elements with their own pinch handling
@@ -1163,7 +1293,9 @@ $('#btnWipe').addEventListener('click', async () => {
    This JS layer catches what CSS alone misses (notably iOS home-screen PWA):
    a second touchend within 300ms is preventDefault()ed so its click never fires.
    Exclusions, each a past real bug if guarded:
-   - #shutterBtn: preventDefault would eat the shutter click (v0.1.1 no-response bug)
+   - #shutterBtn: preventDefault would eat the shutter click (v0.1.1 no-response bug).
+     The camera view has its own stronger lock above (v0.1.11) which does
+     cover the shutter — safe there because the shutter fires on pointerup.
    - [data-noguard]: self-managed gesture areas (photo stage, grid pinch, draw
      stage, colour picker, version label's 5-tap test-mode unlock)
    - form inputs: colour picker etc. must keep their native tap behaviour

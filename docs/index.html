@@ -8,7 +8,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=11">
+<link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
 
@@ -54,7 +54,7 @@
   <header class="bar">
     <button class="bar-btn" data-back type="button">＜</button>
     <h1>アルバム</h1>
-    <button id="btnBoard" class="bar-btn wide" type="button">コルクボード</button>
+    <button id="btnBoard" class="bar-btn wide" type="button">⭐️ お気に入り</button>
   </header>
   <div id="rollList" class="roll-list"></div>
 </section>
@@ -66,7 +66,7 @@
     <h1 id="rollTitle">ロール</h1>
     <button id="btnSelectMode" class="bar-btn wide" type="button">選択</button>
   </header>
-  <div class="roll-meta"><span id="rollMeta"></span><span class="roll-actions"><button id="btnRollShare" class="mini-btn" type="button">共有</button><button id="btnRollZip" class="mini-btn" type="button">まとめて保存</button></span></div>
+  <div class="roll-meta"><span id="rollMeta"></span><span class="roll-actions"><button id="btnRollZip" class="mini-btn" type="button">まとめて保存</button></span></div>
   <div id="grid" class="grid" data-noguard></div>
   <div id="selBar" class="sel-bar hidden">
     <button id="btnSelShare" type="button">共有</button>
@@ -89,7 +89,7 @@
   <div id="saveCheck" class="hidden" aria-hidden="true">✓</div>
   <div class="photo-bar">
     <button id="btnFav" type="button" aria-label="お気に入り">
-      <svg viewBox="0 0 24 24" width="24" height="24"><path id="favPath" d="M12 21s-7.5-4.9-10-9.3C.4 8.6 2.3 5 5.7 5c2 0 3.4 1.1 4.3 2.4h4C15 6.1 16.4 5 18.4 5c3.4 0 5.3 3.6 3.6 6.7C19.5 16.1 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="1.7" transform="scale(0.92) translate(1,0)"/></svg>
+      <svg viewBox="0 0 24 24" width="24" height="24"><path id="favPath" d="M12 2.7l2.85 6.05 6.65.8-4.9 4.6 1.3 6.55L12 17.5l-5.9 3.2 1.3-6.55-4.9-4.6 6.65-.8L12 2.7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
       <span>お気に入り</span>
     </button>
     <button id="btnDraw" type="button">
@@ -103,14 +103,14 @@
   </div>
 </section>
 
-<!-- ===== Cork board ===== -->
-<section id="view-board" class="view">
-  <header class="bar cork-bar">
+<!-- ===== Favorites (star) ===== -->
+<section id="view-board" class="view light">
+  <header class="bar">
     <button class="bar-btn" data-back type="button">＜</button>
-    <h1>コルクボード</h1>
+    <h1>⭐️ お気に入り</h1>
     <span></span>
   </header>
-  <div id="boardGrid" class="board"></div>
+  <div id="boardGrid" class="grid fav-grid"></div>
 </section>
 
 <!-- ===== Drawing ===== -->
@@ -146,57 +146,59 @@
   </div>
 </section>
 
-<!-- ===== Share sheet ===== -->
-<div id="sheetShare" class="sheet-wrap hidden">
-  <div class="sheet-backdrop"></div>
-  <div class="sheet">
-    <div class="sheet-grip"></div>
-    <div class="sheet-row">
-      <button id="btnShareFiles" type="button">8枚をそのまま共有</button>
-    </div>
-    <div class="sheet-row">
-      <button id="btnShareStrip" type="button">1枚にまとめて共有</button>
-    </div>
-  </div>
-</div>
-
-<!-- ===== Settings sheet ===== -->
-<div id="sheetSettings" class="sheet-wrap hidden">
-  <div class="sheet-backdrop"></div>
-  <div class="sheet">
-    <div class="sheet-grip"></div>
-    <div id="installRow" class="sheet-row hidden">
-      <button id="btnInstall" type="button">ホーム画面に追加</button>
+<!-- ===== Settings (dedicated screen) ===== -->
+<section id="view-settings" class="view light">
+  <header class="bar">
+    <button class="bar-btn" data-back type="button">＜</button>
+    <h1>設定</h1>
+    <span></span>
+  </header>
+  <div class="settings-body">
+    <div id="installRow" class="set-card hidden">
+      <button id="btnInstall" class="set-action" type="button"><span>ホーム画面に追加</span><span class="set-chev" aria-hidden="true">＞</span></button>
       <p id="installGuide" class="hidden">共有ボタンから「ホーム画面に追加」を選んでください</p>
     </div>
-    <div class="sheet-row">
-      <span class="sheet-label">ストレージ</span>
+
+    <section class="set-card">
+      <h2 class="set-card-title">サウンド設定</h2>
+      <label class="switch-row"><span>撮影音</span><input type="checkbox" id="chkShutterSound"></label>
+    </section>
+
+    <section class="set-card">
+      <h2 class="set-card-title">現在のメモリ使用量</h2>
       <p id="storageInfo" class="storage-info">—</p>
-    </div>
-    <div class="sheet-row">
-      <span class="sheet-label">ロールの削除</span>
-      <div id="rollDeleteList"></div>
-    </div>
-    <div class="sheet-row danger-zone">
-      <span class="sheet-label">全データの削除</span>
-      <button id="btnWipe" class="danger" type="button">全データを削除</button>
-    </div>
-    <div class="sheet-row">
-      <button id="btnUpdate" type="button">更新</button>
-    </div>
-    <div id="devSection" class="hidden">
-      <div class="sheet-section-head">開発用</div>
-      <div id="testRow" class="sheet-row">
-        <label class="switch-row"><span>テストモード</span><input type="checkbox" id="chkTestMode"></label>
-        <button id="btnDayReset" type="button">1日の撮影カウンタをリセット</button>
-        <p class="test-note">閲覧期限が1分になります</p>
+    </section>
+
+    <section class="set-card">
+      <h2 class="set-card-title">データの削除</h2>
+      <button id="btnDeleteNonFav" class="set-action" type="button"><span>お気に入り以外を削除</span><span class="set-chev" aria-hidden="true">＞</span></button>
+      <p class="test-note">お気に入り（⭐️）にした写真は残ります</p>
+      <div class="danger-zone">
+        <button id="btnWipe" class="set-action danger" type="button"><span>全て削除</span><span class="set-chev" aria-hidden="true">＞</span></button>
+        <p class="test-note">お気に入りを含む、全てのデータを削除します</p>
       </div>
+    </section>
+
+    <section class="set-card">
+      <button id="btnUpdate" class="set-action" type="button"><span>更新</span><span class="set-chev" aria-hidden="true">＞</span></button>
+    </section>
+
+    <div id="devSection" class="hidden">
+      <section class="set-card">
+        <h2 class="set-card-title">開発用</h2>
+        <div id="testRow">
+          <label class="switch-row"><span>テストモード</span><input type="checkbox" id="chkTestMode"></label>
+          <button id="btnDayReset" class="set-action" type="button"><span>1日の撮影カウンタをリセット</span><span class="set-chev" aria-hidden="true">＞</span></button>
+          <p class="test-note">閲覧期限が1分になります</p>
+        </div>
+      </section>
     </div>
-    <div class="sheet-row version-row">
-      <span id="versionLabel" data-noguard>8カメラ 0.1.10</span>
+
+    <div class="set-version">
+      <span id="versionLabel" data-noguard>8カメラ 0.1.11</span>
     </div>
   </div>
-</div>
+</section>
 
 <!-- ===== Confirm dialog ===== -->
 <div id="confirmDlg" class="dlg-wrap hidden">
@@ -210,6 +212,6 @@
 </div>
 
 <div id="busy" class="hidden"><div class="busy-spin"></div></div>
-<script src="app.js?v=11"></script>
+<script src="app.js?v=12"></script>
 </body>
 </html>
