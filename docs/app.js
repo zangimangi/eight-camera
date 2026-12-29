@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.1';
+const APP_VERSION = '0.1.2';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -157,7 +157,7 @@ async function processedCanvas(photo) {
   procCache.set(photo.id, cv);
   return cv;
 }
-async function exportBlob(photo) {
+async function exportCanvas(photo) {
   const cv = await processedCanvas(photo);
   const out = document.createElement('canvas'); out.width = cv.width; out.height = cv.height;
   const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
@@ -165,13 +165,48 @@ async function exportBlob(photo) {
     const d = await createImageBitmap(photo.drawingBlob);
     ctx.drawImage(d, 0, 0, out.width, out.height); d.close();
   }
+  return out;
+}
+async function exportBlob(photo) {
+  const out = await exportCanvas(photo);
   return new Promise(res => out.toBlob(res, 'image/jpeg', 0.92));
+}
+/* film strip: all frames on one black film band with perforations. No text, dates or watermarks. */
+function roundRectPath(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+async function filmStripBlob(photos) {
+  const FW = 480, FH = 320, GAP = 18, MX = 36, BAND = 58;
+  const W = MX * 2 + FW * photos.length + GAP * (photos.length - 1);
+  const H = BAND * 2 + FH;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#0b0b0c'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#cfcfc8';
+  const hw = 36, hh = 26;
+  for (let x = MX - 4; x + hw <= W - MX + 4; x += 68) {
+    roundRectPath(ctx, x, (BAND - hh) / 2, hw, hh, 6); ctx.fill();
+    roundRectPath(ctx, x, H - BAND + (BAND - hh) / 2, hw, hh, 6); ctx.fill();
+  }
+  for (let i = 0; i < photos.length; i++) {
+    const img = await exportCanvas(photos[i]);
+    ctx.drawImage(img, MX + i * (FW + GAP), BAND, FW, FH);
+  }
+  return new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
 }
 async function shareOrDownload(photos, zipName) {
   const files = [];
+  const usedNames = new Set();
   for (const p of photos) {
     const b = await exportBlob(p);
-    files.push(new File([b], fileStamp(p.capturedAt) + '.jpg', { type: 'image/jpeg' }));
+    let name = fileStamp(p.capturedAt) + '.jpg';
+    if (usedNames.has(name)) { let n = 2; while (usedNames.has(name.replace('.jpg', '_' + n + '.jpg'))) n++; name = name.replace('.jpg', '_' + n + '.jpg'); }
+    usedNames.add(name);
+    files.push(new File([b], name, { type: 'image/jpeg' }));
   }
   if (files.length && navigator.canShare && navigator.canShare({ files })) {
     try { await navigator.share({ files }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
@@ -483,7 +518,7 @@ async function renderAlbum() {
     .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
   if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません</p>'; return; }
   for (const r of rolls) {
-    const card = document.createElement('button'); card.type = 'button'; card.className = 'roll-card';
+    const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
     if (r.state === 'ready') {
       card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
       card.addEventListener('click', async () => {
@@ -496,6 +531,9 @@ async function renderAlbum() {
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
       card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDate(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
       card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
+      const sb = document.createElement('button'); sb.type = 'button'; sb.className = 'rc-share'; sb.textContent = '共有';
+      sb.addEventListener('click', e => { e.stopPropagation(); openShareSheet(r.id); });
+      card.appendChild(sb);
     }
     list.appendChild(card);
   }
@@ -564,6 +602,35 @@ $('#btnRollZip').addEventListener('click', async () => {
   const entries = [];
   for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
+});
+/* ---------- roll sharing (opened rolls only) ---------- */
+let shareRollId = null;
+const shareSheet = $('#sheetShare');
+async function openShareSheet(rollId) {
+  shareRollId = rollId;
+  const ps = await photosOfRoll(rollId);
+  $('#btnShareFiles').textContent = ps.length + '枚をそのまま共有';
+  shareSheet.classList.remove('hidden');
+}
+function closeShareSheet() { shareSheet.classList.add('hidden'); }
+shareSheet.querySelector('.sheet-backdrop').addEventListener('click', closeShareSheet);
+$('#btnRollShare').addEventListener('click', () => openShareSheet(currentRollId));
+$('#btnShareFiles').addEventListener('click', async () => {
+  const id = shareRollId; closeShareSheet();
+  const ps = await photosOfRoll(id);
+  if (ps.length) shareOrDownload(ps); /* Web Share files when available, ZIP download otherwise */
+});
+$('#btnShareStrip').addEventListener('click', async () => {
+  const id = shareRollId; closeShareSheet();
+  const ps = await photosOfRoll(id);
+  if (!ps.length) return;
+  const blob = await filmStripBlob(ps);
+  if (!blob) return;
+  const f = new File([blob], 'eight-camera_film_' + fileStamp(Date.now()) + '.jpg', { type: 'image/jpeg' });
+  if (navigator.canShare && navigator.canShare({ files: [f] })) {
+    try { await navigator.share({ files: [f] }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  download(f, f.name);
 });
 /* grid pinch: change column count */
 (() => {
