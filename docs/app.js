@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.6';
+const APP_VERSION = '0.1.7';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -729,6 +729,7 @@ let pv = { scale: 1, tx: 0, ty: 0 };
 function applyPv() { photoImg.style.transform = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; }
 async function openPhoto(list, idx, rollId) {
   photoCtx = { list, idx, rollId };
+  $('#view-photo').classList.remove('ui-hide');
   go('photo'); await showPhoto();
 }
 async function showPhoto() {
@@ -738,6 +739,7 @@ async function showPhoto() {
   const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
   if (p.drawingBlob) { const d = await createImageBitmap(p.drawingBlob); ctx.drawImage(d, 0, 0, out.width, out.height); d.close(); }
   photoImg.src = out.toDataURL('image/jpeg', 0.92);
+  photoImg.classList.remove('swap'); void photoImg.offsetWidth; photoImg.classList.add('swap');
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
   $('#btnFav').classList.toggle('on', !!p.favorite);
@@ -756,6 +758,23 @@ $('#btnFav').addEventListener('click', async () => {
 });
 $('#btnShare').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) shareOrDownload([p]); });
 $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) openDraw(p); });
+/* viewer chrome: a clean single tap (not a swipe, pinch or double tap) toggles the bars */
+(() => {
+  let sx = 0, sy = 0, st = 0, timer = 0;
+  const active = new Set();
+  stage.addEventListener('pointerdown', e => {
+    active.add(e.pointerId);
+    sx = e.clientX; sy = e.clientY; st = Date.now();
+  });
+  stage.addEventListener('pointerup', e => {
+    active.delete(e.pointerId);
+    if (active.size > 0) return; // pinch: not a tap
+    if (Math.hypot(e.clientX - sx, e.clientY - sy) > 8 || Date.now() - st > 300) return;
+    if (timer) { clearTimeout(timer); timer = 0; return; } // second tap: leave it to double-tap zoom
+    timer = setTimeout(() => { timer = 0; $('#view-photo').classList.toggle('ui-hide'); }, 280);
+  });
+  stage.addEventListener('pointercancel', e => active.delete(e.pointerId));
+})();
 (() => {
   const ptrs = new Map(); let startDist = 0, startScale = 1, lastTap = 0, downX = 0, downY = 0, moved = false;
   stage.addEventListener('pointerdown', e => {
@@ -801,8 +820,9 @@ async function renderBoard() {
   for (const p of favs) {
     const cv = await processedCanvas(p);
     const el = document.createElement('div'); el.className = 'print';
-    const ang = (mulberry32(hashStr(p.id))() * 10 - 5).toFixed(2);
+    const ang = (mulberry32(hashStr(p.id))() * 5.2 - 2.6).toFixed(2);
     el.style.transform = 'rotate(' + ang + 'deg)';
+    el.style.boxShadow = (-ang * 0.9).toFixed(1) + 'px 9px 18px rgba(62,38,8,.30), 0 1px 1px rgba(62,38,8,.20)';
     const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
     el.appendChild(img);
     el.addEventListener('click', () => openPhoto(favs, favs.indexOf(p), null));
