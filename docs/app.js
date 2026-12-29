@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
@@ -416,6 +416,10 @@ async function setTorch(on) {
 function pressFeedback() {
   shutterSound();
   const bo = $('#blackout'); bo.classList.add('on'); setTimeout(() => bo.classList.remove('on'), 110);
+  /* presentation only: brief flash frame + film-advance jiggle of the finder */
+  const fl = $('#shotFlash'); fl.classList.remove('on'); void fl.offsetWidth; fl.classList.add('on');
+  const fw = document.querySelector('.finder-wrap'); fw.classList.remove('advance'); void fw.offsetWidth; fw.classList.add('advance');
+  setTimeout(() => fw.classList.remove('advance'), 340);
 }
 /* shared save path: used by the live capture and the file-input fallback alike */
 async function savePhoto(blob, useFlash) {
@@ -586,7 +590,7 @@ async function renderAlbum() {
   const list = $('#rollList'); list.innerHTML = '';
   const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
     .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
-  if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません</p>'; return; }
+  if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; return; }
   for (const r of rolls) {
     const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
     if (r.state === 'ready') {
