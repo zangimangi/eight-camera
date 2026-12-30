@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.28';
+const APP_VERSION = '0.1.29';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -511,6 +511,7 @@ async function startCamera() {
     video.setAttribute('playsinline', '');
     video.setAttribute('muted', '');
     video.srcObject = stream;
+    fitVideo(); setTimeout(fitVideo, 400);
     try { await video.play(); } catch (e) {
       video.addEventListener('loadedmetadata', () => { video.play().catch(() => {}); }, { once: true });
     }
@@ -757,7 +758,12 @@ async function capture() {
          per shot and frozen into the saved blob's dimensions, so it
          never changes afterwards. Falls back to 3:2 only if the
          finder has no size (cannot happen while a frame is live). */
-      const fr = video.getBoundingClientRect();
+      /* v0.1.29: the reference box is the LCD screen (.lcd-screen),
+         not the video element — the video is cover-fitted by JS
+         (fitVideo, below) so its own rect no longer equals the
+         display box. Display crop and capture crop both derive from
+         this one box, so they always agree. */
+      const fr = (document.querySelector('.lcd-screen') || video).getBoundingClientRect();
       const targetAR = (fr.width > 0 && fr.height > 0) ? fr.width / fr.height : 3 / 2;
       let sw = vw, sh = vw / targetAR;
       if (sh > vh) { sh = vh; sw = vh * targetAR; }
@@ -926,12 +932,13 @@ async function updateCounters(pop) {
   const el = $('#remainCount');
   el.textContent = remain;
   el.classList.toggle('last', remain === 1);
-  if (pop) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
+  if (pop) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); hudState.popAt = Date.now(); setTimeout(drawHud, 190); }
   if (completedNow) {
     rollJustCompleted = false;
     const cw = document.querySelector('.counter-window');
     cw.classList.remove('complete'); void cw.offsetWidth; cw.classList.add('complete');
     setTimeout(() => cw.classList.remove('complete'), 1200);
+    hudState.glowUntil = Date.now() + 1100; setTimeout(drawHud, 1250);
     showCamMsg('ロールが完成しました');
     /* completion chime, slightly after the shutter sound of the 8th shot */
     setTimeout(rollCompleteSound, 450);
@@ -940,6 +947,8 @@ async function updateCounters(pop) {
   document.querySelectorAll('#remainSeg i').forEach((s, i) => s.classList.toggle('off', i >= remain));
   /* v0.1.28: the LCD header shows a battery glyph (HTML) + this number only */
   $('#todayRemain').textContent = '' + left;
+  /* v0.1.29: mirror the same state into the canvas HUD */
+  hudState.remain = remain; hudState.left = left; drawHud();
   $('#shutterBtn').disabled = left <= 0 || capturing;
 }
 const FLASH_LABELS = { on: 'オン', off: 'オフ', auto: 'オート' };
@@ -950,7 +959,158 @@ function renderFlash() {
   /* v0.1.28: the in-LCD flash indicator follows the same mode
      (auto = bolt + A, on = bolt only, off = bolt with a slash) */
   const lf = $('#lcdFlash'); if (lf) lf.dataset.mode = settings.flash;
+  drawHud();
 }
+
+/* ---------- v0.1.29: low-res LCD view + canvas HUD ----------
+   The picture the user sees is NOT the raw video: each frame is drawn
+   onto #lcdView at 164x246 and scaled back up with image-rendering:
+   pixelated, so the coarseness lives in the picture itself, like a
+   period digicam LCD. Capture and frameBrightness keep reading the
+   video element directly — full resolution, unchanged — and the video
+   keeps its layout box, so the capture aspect logic is untouched. If
+   the canvas path fails repeatedly, the canvas hides and the plain
+   video shows through (fallback).
+   The HUD is drawn on #lcdHud at half size (183x275) and scaled up
+   the same way, following the approved sample's canvas approach. The
+   state stays where it always was: updateCounters() and renderFlash()
+   own the numbers / mode and the (now visually hidden) DOM HUD; they
+   mirror into hudState and call drawHud(). */
+const lcdView = $('#lcdView'), lcdHud = $('#lcdHud'), camViewEl = $('#view-camera');
+const lcdCtx = lcdView ? lcdView.getContext('2d') : null;
+const hudCtx = lcdHud ? lcdHud.getContext('2d') : null;
+let hudState = { remain: 8, left: DAY_LIMIT, popAt: 0, glowUntil: 0 };
+function drawHud() {
+  if (!hudCtx || !lcdHud) return;
+  const g = hudCtx, W = lcdHud.width;
+  g.clearRect(0, 0, W, lcdHud.height);
+  g.fillStyle = '#fff'; g.strokeStyle = '#fff';
+  g.shadowColor = 'rgba(0,0,0,0.55)'; g.shadowBlur = 2; g.shadowOffsetX = 1; g.shadowOffsetY = 1;
+  /* counter: remaining shots + segment bar (yellow on the last shot,
+     brief pop right after a shot, glow when a roll completes) */
+  const main = hudState.remain === 1 ? '#ffd60a' : '#fff';
+  g.save();
+  if (Date.now() - hudState.popAt < 170) { g.globalAlpha = .55; g.translate(0, -1.5); }
+  if (Date.now() < hudState.glowUntil) { g.shadowColor = 'rgba(255,255,255,.9)'; g.shadowBlur = 6; }
+  g.fillStyle = main;
+  g.font = '700 8.5px ui-monospace, Menlo, monospace';
+  g.fillText('' + hudState.remain, 6, 13);
+  const rw = g.measureText('' + hudState.remain).width;
+  g.fillStyle = 'rgba(255,255,255,.85)';
+  g.font = '700 6px ui-monospace, Menlo, monospace';
+  g.fillText('/ 8', 6 + rw + 2, 13);
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = i < hudState.remain ? main : 'rgba(255,255,255,.28)';
+    g.fillRect(6 + i * 5.4, 17.5, 4.2, 1.6);
+  }
+  g.restore();
+  /* flash mode, centre top: auto = bolt + A, on = bolt, off = bolt + slash */
+  g.save();
+  const mode = settings.flash, bx = W / 2 - 5.4, by = 4.6, s = 0.52;
+  g.fillStyle = '#fff';
+  g.beginPath();
+  g.moveTo(bx + 7.2 * s, by);
+  g.lineTo(bx, by + 10.2 * s);
+  g.lineTo(bx + 4.4 * s, by + 10.2 * s);
+  g.lineTo(bx + 3.4 * s, by + 18 * s);
+  g.lineTo(bx + 11.4 * s, by + 6.6 * s);
+  g.lineTo(bx + 6.6 * s, by + 6.6 * s);
+  g.closePath(); g.fill();
+  if (mode === 'auto') {
+    g.fillStyle = '#fff';
+    g.font = '700 7px ui-monospace, Menlo, monospace';
+    g.fillText('A', bx + 8, by + 8.8);
+  }
+  if (mode === 'off') {
+    /* slash with a dark under-stroke so it reads as "crossed out"
+       instead of merging into the bolt at this size */
+    g.beginPath(); g.moveTo(bx + 7.6, by - 1.8); g.lineTo(bx - 1.6, by + 11.4);
+    g.strokeStyle = 'rgba(0,0,0,.5)'; g.lineWidth = 1.9; g.stroke();
+    g.beginPath(); g.moveTo(bx + 7.6, by - 1.8); g.lineTo(bx - 1.6, by + 11.4);
+    g.strokeStyle = '#fff'; g.lineWidth = 1; g.stroke();
+  }
+  g.restore();
+  /* today's remainder, right: battery glyph over the number */
+  g.save();
+  const ex = W - 11.5, ey = 5;
+  g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 1;
+  g.fillRect(ex + 1.5, ey - 1.6, 3, 1.6);
+  g.strokeRect(ex, ey, 6.5, 10.5);
+  g.fillRect(ex + 1.2, ey + 5.4, 4.1, 1.7);
+  g.fillRect(ex + 1.2, ey + 8, 4.1, 1.7);
+  g.font = '700 6.5px ui-monospace, Menlo, monospace';
+  const t = '' + hudState.left;
+  g.fillText(t, ex + 3.25 - g.measureText(t).width / 2, ey + 19.5);
+  g.restore();
+}
+let lcdLoopOn = false, lcdFailures = 0;
+function lcdFrame() {
+  if (!lcdLoopOn) return;
+  requestAnimationFrame(lcdFrame);
+  if (!lcdCtx || !stream || video.readyState < 2 || !video.videoWidth) return;
+  if (!camViewEl.classList.contains('active')) return;
+  try {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const targetAR = lcdView.width / lcdView.height;
+    let sw = vw, sh = vw / targetAR;
+    if (sh > vh) { sh = vh; sw = vh * targetAR; }
+    lcdCtx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, lcdView.width, lcdView.height);
+    lcdFailures = 0;
+  } catch (e) {
+    if (++lcdFailures > 30) { lcdLoopOn = false; lcdView.style.display = 'none'; diag('lcd view fallback: ' + (e && e.message)); }
+  }
+}
+function startLcdLoop() { if (lcdLoopOn || !lcdCtx) return; lcdLoopOn = true; requestAnimationFrame(lcdFrame); }
+
+/* --- cover-fit for the video element itself (the fallback path) ---
+   v0.1.28 real-device bug: after the app was reopened on iPhone, the
+   finder picture came back shrunk with black bars on all four sides
+   (non-uniform scale), while the HUD and grid — pure CSS layout —
+   stayed exactly right. Measured for this fix: the app never resizes
+   the video in JS, the only #finder rule is inset:0 +
+   object-fit:cover, and in Chromium the rendered content fills the
+   box under every stream swap / restart / re-init condition. So the
+   divergence is inside WebKit's rendering of a MediaStream whose
+   capture session was interrupted by the app being backgrounded: it
+   stops applying object-fit:cover against the CSS box and lays the
+   picture out against a stale size. The fix removes the dependency
+   instead of poking at it: the video element is sized IN PIXELS from
+   the stream's own aspect and the LCD box (cover), centred via
+   left/top, so the picture fills the LCD whatever object-fit does
+   (element aspect == stream aspect, so the rendering fills the
+   element at any object-fit value). The canvas path above never
+   relied on object-fit; capture() reads the LCD box, so display and
+   capture crops agree on every path. */
+const lcdScreenEl = document.querySelector('.lcd-screen');
+function fitVideo() {
+  if (!lcdScreenEl) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const bw = lcdScreenEl.clientWidth, bh = lcdScreenEl.clientHeight;
+  if (!vw || !vh || !bw || !bh) return;
+  const scale = Math.max(bw / vw, bh / vh);
+  const w = Math.ceil(vw * scale), h = Math.ceil(vh * scale);
+  video.style.width = w + 'px';
+  video.style.height = h + 'px';
+  video.style.left = Math.round((bw - w) / 2) + 'px';
+  video.style.top = Math.round((bh - h) / 2) + 'px';
+}
+video.addEventListener('loadedmetadata', fitVideo);
+if (window.ResizeObserver && lcdScreenEl) new ResizeObserver(fitVideo).observe(lcdScreenEl);
+window.addEventListener('resize', fitVideo);
+/* reopening / returning to the app: if iOS ended the stream while
+   backgrounded, restart it; either way re-play and re-fit, since the
+   stream's dimensions may only settle after a short delay. */
+let resumeArmed = false;
+function resumeCamera() {
+  if (!resumeArmed) return;
+  fitVideo();
+  const track = stream && stream.getVideoTracks && stream.getVideoTracks()[0];
+  if (!stream || !track || track.readyState === 'ended') { diag('resume: stream ended, restarting camera'); startCamera(); return; }
+  try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
+  setTimeout(fitVideo, 300); setTimeout(fitVideo, 1000);
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') resumeCamera(); });
+window.addEventListener('pageshow', resumeCamera);
 $('#btnFlash').addEventListener('click', () => {
   settings.flash = settings.flash === 'auto' ? 'on' : settings.flash === 'on' ? 'off' : 'auto';
   saveSettings(); renderFlash();
@@ -2221,6 +2381,8 @@ if ('serviceWorker' in navigator) {
   await updateCounters();
   showView('camera');
   startCamera();
+  startLcdLoop();
+  resumeArmed = true;
   if (location.hash === '#selftest') runSelfTest();
 })();
 
