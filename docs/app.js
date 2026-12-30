@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.17';
+const APP_VERSION = '0.1.18';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -1032,10 +1032,6 @@ async function renderAlbum() {
     band.innerHTML = '<span class="sb-no">8</span><div><div class="sb-t">撮影中のロール</div><div class="sb-s">あと' + Math.max(0, 8 - (shooting.shotCount || 0)) + '枚で開封できます</div></div>';
     list.appendChild(band);
   }
-  if (rolls.length) {
-    const hint = document.createElement('p'); hint.className = 'swipe-hint'; hint.textContent = 'ロールは左へスワイプで削除できます';
-    list.appendChild(hint);
-  }
 }
 
 /* ---------- roll grid ---------- */
@@ -1194,7 +1190,7 @@ async function showPhoto() {
   if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
-  { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日 ・ 星の写真だけ残ります') : '星の写真だけ残ります'; } }
+  { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日') : ''; } }
   $('#btnFav').classList.toggle('on', !!p.favorite);
   renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
@@ -1205,11 +1201,15 @@ function stepPhoto(d) {
 }
 $('#btnFav').addEventListener('click', async () => {
   const p = photoCtx.list[photoCtx.idx]; if (!p) return;
-  /* a photo whose roll is gone (rollId nulled by an older version, or the
-     roll record deleted) is detached: a detached favourite is permanent
-     and cannot be unmarked, and a detached non-favourite (which should
-     not exist) cannot be marked — either way there is nothing to toggle */
-  if (!p.rollId || !(await dbGet('rolls', p.rollId))) return;
+  /* a photo whose roll is gone (roll record deleted by expiry / roll
+     deletion) is detached. A detached FAVOURITE is permanent by design
+     and cannot be unmarked — that is the only case with nothing to
+     toggle. v0.1.18: the old guard returned silently for ANY missing
+     roll, which made this button completely dead (no visual change, no
+     save) for a detached non-favourite too; marking one is now allowed
+     (it simply becomes a detached favourite on the board). */
+  const roll = p.rollId ? await dbGet('rolls', p.rollId) : null;
+  if (!roll && p.favorite) return;
   p.favorite = !p.favorite; await dbPut('photos', p);
   $('#btnFav').classList.toggle('on', p.favorite);
 });
@@ -1436,22 +1436,40 @@ async function openDraw(photo) {
    preview and the final redraw use the same per-segment widths, and the
    final redraw can only make the last few segments thinner (exit taper),
    never thicker. */
+/* width of the stroke at one point, shared by segment drawing and the
+   end dots below so live preview and final redraw agree exactly (the
+   v0.1.12 no-fattening rule). v0.1.18: the taper floor rises from 0.25
+   to 0.55 — at 0.25 the first/last millimetres of a stroke narrowed to
+   a thin spike and read as angular, however round the cap was; the core
+   width (taper 1 mid-stroke) is unchanged. */
+function widthAtPoint(s, pt, ib, nRaw, final) {
+  const taperIn = Math.min(1, ib / 6);
+  const taperOut = final ? Math.min(1, (nRaw - ib) / 6) : 1;
+  const taper = Math.min(taperIn, taperOut) * 0.45 + 0.55;
+  return Math.max(0.6, PEN_WIDTHS[s.w] * pt.w * taper);
+}
 function strokeSegment(ctx, s, i, final) {
-  const n = s.points.length;
   const a = s.points[i - 1], b = s.points[i];
   /* smoothed (Chaikin) points carry `oi`, their fractional index in the
      RAW stroke: taper is computed from the raw index, so the final
      redraw's width at any point along the stroke matches the live
      preview's width there (the v0.1.12 no-fattening rule survives
-     smoothing, which otherwise inflates the point count) */
+     smoothing, which otherwise inflates the point count). Live points
+     carry no oi: their raw index is the segment index i itself. */
   const ib = (b.oi != null ? b.oi : i);
-  const nRaw = s.nRaw != null ? s.nRaw : n;
-  const taperIn = Math.min(1, ib / 6);
-  const taperOut = final ? Math.min(1, (nRaw - ib) / 6) : 1;
-  const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
-  ctx.lineWidth = Math.max(0.6, PEN_WIDTHS[s.w] * b.w * taper);
+  const nRaw = s.nRaw != null ? s.nRaw : s.points.length;
+  ctx.lineWidth = widthAtPoint(s, b, ib, nRaw, final);
   ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
   ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
+}
+/* a filled disc of the stroke's own width at a point: guarantees the
+   stroke ends are true semicircles even where per-segment stroking or
+   Chaikin resampling would leave a flat or angled tip (v0.1.18), and
+   gives a one-point stroke (a tap) a visible dot at all. Single opaque
+   pass, same colour — no bleed, no width change elsewhere. */
+function stampDot(ctx, s, pt, wPx) {
+  ctx.fillStyle = s.color; ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+  ctx.beginPath(); ctx.arc(pt.x * drawCv.width, pt.y * drawCv.height, wPx / 2, 0, Math.PI * 2); ctx.fill();
 }
 /* Chaikin corner cutting (v0.1.14 paint smoothing): two iterations turn
    the raw polyline's corners into short arcs, with widths interpolated
@@ -1477,13 +1495,27 @@ function chaikinPoints(points) {
   return pts;
 }
 function strokePath(ctx, s, final = true) {
-  if (s.points.length < 2) return;
+  if (!s.points.length) return;
   ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   /* no bleed: a single fully opaque, crisp pass only — no halo, no shadow,
      no blurred underlay. Taper (entry/exit) and speed/pressure width stay. */
   ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+  if (s.points.length === 1) {
+    /* a tap: one round dot, a pen dab at (nearly) the pen's nominal
+       width. The stored w of a lone point is just the 0.3 entry value,
+       which would stamp a near-invisible speck; this case has no core
+       width to preserve, so the dab uses the full width factor. */
+    const p = s.points[0];
+    stampDot(ctx, s, p, Math.max(0.6, PEN_WIDTHS[s.w] * Math.max(p.w, 0.85)));
+    return;
+  }
   const eff = final && s.points.length >= 4 ? { color: s.color, w: s.w, points: chaikinPoints(s.points), nRaw: s.points.length } : s;
   for (let i = 1; i < eff.points.length; i++) strokeSegment(ctx, eff, i, final);
+  /* v0.1.18 rounder ends: stamp a disc of the local width on both ends */
+  const nRaw = eff.nRaw != null ? eff.nRaw : eff.points.length;
+  const p0 = eff.points[0], pN = eff.points[eff.points.length - 1];
+  stampDot(ctx, eff, p0, widthAtPoint(eff, p0, p0.oi != null ? p0.oi : 0, nRaw, final));
+  stampDot(ctx, eff, pN, widthAtPoint(eff, pN, pN.oi != null ? pN.oi : nRaw - 1, nRaw, final));
 }
 function redrawStrokes() {
   drawCtx.clearRect(0, 0, drawCv.width, drawCv.height);
@@ -1536,8 +1568,14 @@ function clampDrawPan() {
     if (ptrs.size === 2) { startPinch(); return; }
     if (ptrs.size > 2 || blocked) return;
     const p = canvasPos(e);
-    curStroke = { color: penColor, w: penWidthIdx, points: [{ x: p.x, y: p.y, w: 0.3 }] };
+    /* v0.1.18: the entry point starts at w 0.5 (was 0.3) so the head of
+       the stroke is fuller and rounder from the first pixel */
+    curStroke = { color: penColor, w: penWidthIdx, points: [{ x: p.x, y: p.y, w: 0.5 }] };
     strokes.push(curStroke); last = p; lastT = performance.now();
+    /* v0.1.18: stamp the start dot immediately, at exactly the width the
+       final redraw will give the first point, so the stroke's head is
+       round while drawing and does not change when the finger lifts */
+    stampDot(drawCtx, curStroke, curStroke.points[0], widthAtPoint(curStroke, curStroke.points[0], 0, 1, false));
   });
   drawCv.addEventListener('pointermove', e => {
     if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1839,7 +1877,11 @@ $('#btnWipe').addEventListener('click', async () => {
      The camera view has its own stronger lock above (v0.1.11) which does
      cover the shutter — safe there because the shutter fires on pointerup.
    - [data-noguard]: self-managed gesture areas (photo stage, grid pinch, draw
-     stage, colour picker, version label's 5-tap test-mode unlock)
+     stage, colour picker, version label's 5-tap test-mode unlock) and the
+     viewer's floating control bar / roll selection bar (v0.1.18: their
+     buttons must never lose a tap to this guard — a lost tap on the
+     viewer's favourite button read on device as "favourites don't work";
+     CSS touch-action:manipulation still blocks the zoom itself)
    - form inputs: colour picker etc. must keep their native tap behaviour
    - multi-touch: pinch must never be suppressed (pinchUntil window) */
 (() => {
