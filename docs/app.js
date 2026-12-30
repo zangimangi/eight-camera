@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.29';
+const APP_VERSION = '0.1.30';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -962,36 +962,47 @@ function renderFlash() {
   drawHud();
 }
 
-/* ---------- v0.1.29: low-res LCD view + canvas HUD ----------
+/* ---------- v0.1.29: canvas LCD view + canvas HUD ----------
    The picture the user sees is NOT the raw video: each frame is drawn
-   onto #lcdView at 164x246 and scaled back up with image-rendering:
-   pixelated, so the coarseness lives in the picture itself, like a
-   period digicam LCD. Capture and frameBrightness keep reading the
-   video element directly — full resolution, unchanged — and the video
-   keeps its layout box, so the capture aspect logic is untouched. If
-   the canvas path fails repeatedly, the canvas hides and the plain
-   video shows through (fallback).
-   The HUD is drawn on #lcdHud at half size (183x275) and scaled up
-   the same way, following the approved sample's canvas approach. The
-   state stays where it always was: updateCounters() and renderFlash()
-   own the numbers / mode and the (now visually hidden) DOM HUD; they
-   mirror into hudState and call drawHud(). */
+   onto #lcdView and scaled back up, like a period digicam LCD.
+   Capture and frameBrightness keep reading the video element
+   directly — full resolution, unchanged — and the video keeps its
+   layout box, so the capture aspect logic is untouched. If the canvas
+   path fails repeatedly, the canvas hides and the plain video shows
+   through (fallback).
+   The HUD is drawn on #lcdHud, following the approved sample's canvas
+   approach. The state stays where it always was: updateCounters() and
+   renderFlash() own the numbers / mode and the (now visually hidden)
+   DOM HUD; they mirror into hudState and call drawHud().
+   v0.1.30: real-device feedback — the v0.1.29 pass (view at fixed
+   164x246, HUD at 183x275, both pixelated) was too coarse, too "bit".
+   The backing stores now track the LCD box (see sizeLcdCanvases:
+   view at 2x display size, HUD at 1x) and both canvases upscale
+   smoothly (image-rendering: auto). drawHud() still lays out in the
+   183x275 design space and scales by the backing-store factor, so
+   positions and relative sizes are unchanged. */
 const lcdView = $('#lcdView'), lcdHud = $('#lcdHud'), camViewEl = $('#view-camera');
 const lcdCtx = lcdView ? lcdView.getContext('2d') : null;
 const hudCtx = lcdHud ? lcdHud.getContext('2d') : null;
 let hudState = { remain: 8, left: DAY_LIMIT, popAt: 0, glowUntil: 0 };
+const HUD_DW = 183; /* design width: drawHud() lays out in the 183x275
+   space and the context is scaled by lcdHud.width / HUD_DW (v0.1.30) */
 function drawHud() {
   if (!hudCtx || !lcdHud) return;
-  const g = hudCtx, W = lcdHud.width;
-  g.clearRect(0, 0, W, lcdHud.height);
+  const g = hudCtx, W = HUD_DW, S = lcdHud.width / HUD_DW;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, lcdHud.width, lcdHud.height);
+  g.setTransform(S, 0, 0, S, 0, 0);
   g.fillStyle = '#fff'; g.strokeStyle = '#fff';
-  g.shadowColor = 'rgba(0,0,0,0.55)'; g.shadowBlur = 2; g.shadowOffsetX = 1; g.shadowOffsetY = 1;
+  /* shadow offsets/blur are NOT scaled by the transform, so multiply
+     by S by hand to keep the same look as the 1x design */
+  g.shadowColor = 'rgba(0,0,0,0.55)'; g.shadowBlur = 2 * S; g.shadowOffsetX = S; g.shadowOffsetY = S;
   /* counter: remaining shots + segment bar (yellow on the last shot,
      brief pop right after a shot, glow when a roll completes) */
   const main = hudState.remain === 1 ? '#ffd60a' : '#fff';
   g.save();
   if (Date.now() - hudState.popAt < 170) { g.globalAlpha = .55; g.translate(0, -1.5); }
-  if (Date.now() < hudState.glowUntil) { g.shadowColor = 'rgba(255,255,255,.9)'; g.shadowBlur = 6; }
+  if (Date.now() < hudState.glowUntil) { g.shadowColor = 'rgba(255,255,255,.9)'; g.shadowBlur = 6 * S; }
   g.fillStyle = main;
   g.font = '700 8.5px ui-monospace, Menlo, monospace';
   g.fillText('' + hudState.remain, 6, 13);
@@ -1042,6 +1053,7 @@ function drawHud() {
   const t = '' + hudState.left;
   g.fillText(t, ex + 3.25 - g.measureText(t).width / 2, ey + 19.5);
   g.restore();
+  g.setTransform(1, 0, 0, 1, 0, 0);
 }
 let lcdLoopOn = false, lcdFailures = 0;
 function lcdFrame() {
@@ -1082,6 +1094,27 @@ function startLcdLoop() { if (lcdLoopOn || !lcdCtx) return; lcdLoopOn = true; re
    relied on object-fit; capture() reads the LCD box, so display and
    capture crops agree on every path. */
 const lcdScreenEl = document.querySelector('.lcd-screen');
+/* v0.1.30: canvas backing stores track the LCD box — the view canvas
+   at 2x the display size (drawn and upscaled smoothly; the v0.1.29
+   fixed 164x246 + pixelated read as too coarse on device) and the HUD
+   canvas at 1x (drawHud writes in a fixed 183x275 design space and
+   scales by the backing-store factor). Resizing a canvas clears it,
+   so the HUD is redrawn immediately; the view canvas repaints on the
+   next animation frame anyway. */
+function sizeLcdCanvases() {
+  if (!lcdScreenEl) return;
+  const bw = lcdScreenEl.clientWidth, bh = lcdScreenEl.clientHeight;
+  if (!bw || !bh) return;
+  if (lcdView) {
+    const w = Math.round(bw * 2), h = Math.round(bh * 2);
+    if (lcdView.width !== w || lcdView.height !== h) { lcdView.width = w; lcdView.height = h; }
+  }
+  if (lcdHud) {
+    const w = Math.round(bw), h = Math.round(bh);
+    if (lcdHud.width !== w || lcdHud.height !== h) { lcdHud.width = w; lcdHud.height = h; drawHud(); }
+  }
+}
+sizeLcdCanvases();
 function fitVideo() {
   if (!lcdScreenEl) return;
   const vw = video.videoWidth, vh = video.videoHeight;
@@ -1095,8 +1128,9 @@ function fitVideo() {
   video.style.top = Math.round((bh - h) / 2) + 'px';
 }
 video.addEventListener('loadedmetadata', fitVideo);
-if (window.ResizeObserver && lcdScreenEl) new ResizeObserver(fitVideo).observe(lcdScreenEl);
+if (window.ResizeObserver && lcdScreenEl) new ResizeObserver(() => { fitVideo(); sizeLcdCanvases(); }).observe(lcdScreenEl);
 window.addEventListener('resize', fitVideo);
+window.addEventListener('resize', sizeLcdCanvases);
 /* reopening / returning to the app: if iOS ended the stream while
    backgrounded, restart it; either way re-play and re-fit, since the
    stream's dimensions may only settle after a short delay. */
