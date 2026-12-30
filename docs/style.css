@@ -427,3 +427,150 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .bar-btn:active{opacity:1;background:rgba(10,132,255,.14)}
 .bar.overlay .bar-btn:active{background:rgba(255,255,255,.18)}
 .set-action:active{transform:scale(.99);opacity:1;background:rgba(60,45,20,.11)}
+
+/* ============ v0.1.17: design refresh per SPEC §14.6 confirmed samples ============
+   Sample v2 (camera/album/roll/viewer/settings) + paint sample v3 plan B
+   (floating panel). Design only: no logic, data or limit changes.
+   Palette unified to ink / paper / brass / vermilion — iOS blue and the
+   settings green are gone everywhere. Back buttons are SVG chevrons.
+   Paper tone is a single value (--paper) across the light screens. */
+:root{--accent:#1b1b1e;--danger:#bc3817;--paper:#f6f4ef;--brass:#9a7b24;--verm:#bc3817}
+.view.light{background:var(--paper)}
+.view.light .bar{background:rgba(251,249,244,.94)}
+.bar-btn{color:var(--ink)}
+.bar-btn svg{display:block}
+.bar-btn:active{background:rgba(27,27,30,.08)}
+.bar.overlay .bar-btn{color:#fff}
+#btnBoard{color:var(--brass)}
+#btnSelectMode{color:var(--ink)}
+.mini-btn{color:var(--ink)}
+
+/* --- camera: dial counter + body panel + finder grid lines --- */
+.finder-wrap::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,transparent 33.3%,rgba(255,255,255,.10) 33.3%,rgba(255,255,255,.10) calc(33.3% + 1px),transparent calc(33.3% + 1px),transparent 66.6%,rgba(255,255,255,.10) 66.6%,rgba(255,255,255,.10) calc(66.6% + 1px),transparent calc(66.6% + 1px)),linear-gradient(0deg,transparent 33.3%,rgba(255,255,255,.10) 33.3%,rgba(255,255,255,.10) calc(33.3% + 1px),transparent calc(33.3% + 1px),transparent 66.6%,rgba(255,255,255,.10) 66.6%,rgba(255,255,255,.10) calc(66.6% + 1px),transparent calc(66.6% + 1px))}
+.counter-window{border-radius:10px;padding:8px 14px 10px;text-align:left;min-width:92px}
+.counter-window::after{display:none}
+.counter-label{font-size:9.5px;letter-spacing:.16em;color:#b6b09a;font-family:-apple-system,"Hiragino Sans",sans-serif;font-weight:600;margin-bottom:1px}
+.counter-nums{display:flex;align-items:baseline}
+.counter-window span{font-size:24px}
+.counter-window .counter-max{font-size:13px}
+.seg{display:flex;gap:3px;margin-top:6px}
+.seg i{width:14px;height:3px;border-radius:2px;background:#f2ecd9}
+.seg i.off{background:rgba(242,236,217,.25)}
+.cam-bottom{background:linear-gradient(180deg,#2a2a2e,#17171a);border-top:1px solid rgba(255,255,255,.09);padding-top:16px}
+
+/* --- album: no cards — hero, day headings, hairline rows --- */
+.roll-list{gap:0;padding-top:6px}
+.day-head{display:flex;justify-content:space-between;align-items:baseline;margin:18px 2px 2px}
+.day-head:first-child{margin-top:6px}
+.day-head-d{font-size:15px;font-weight:700}
+.day-head-n{font-size:11px;color:var(--muted-warm)}
+#view-album .swipe-wrap{border-radius:0;overflow:visible}
+#view-album .swipe-del{border-radius:0}
+.roll-card{background:transparent;border:none;border-bottom:1px solid rgba(60,45,20,.12);border-radius:0;box-shadow:none;padding:11px 2px}
+.roll-card:active{transform:none}
+.roll-card img{width:46px;height:46px;border:none;border-radius:3px;box-shadow:none}
+.roll-card .sealed{width:46px;height:46px;border-radius:6px;font-size:16px}
+.roll-card .rc-date{font-size:13.5px;font-weight:600}
+.roll-card .rc-sub{font-size:11.5px}
+.rc-exp{margin-left:auto;text-align:right;font-size:11px;color:var(--muted-warm);flex:none}
+.rc-exp b{display:block;font-size:12px;color:var(--ink)}
+.rc-exp.warn b{color:var(--verm)}
+.rc-exp span{display:block;margin-top:1px}
+.roll-card.hero-card{background:#101012;color:#f0ead8;border-bottom:none;border-radius:6px;min-height:148px;align-items:flex-end;padding:14px;box-shadow:0 8px 20px rgba(20,15,5,.25)}
+.hero-d{font-size:17px;font-weight:700}
+.hero-m{font-size:11px;color:#b6b09a;margin-top:3px}
+.roll-card.hero-card .rc-open{background:#f6f4ef;color:var(--ink);margin-left:auto}
+.roll-card .rc-open{background:var(--ink)}
+.shooting-band{margin-top:16px;background:#101012;border-radius:6px;color:#f0ead8;padding:13px 14px;display:flex;align-items:center;gap:12px}
+.sb-no{font-family:ui-monospace,Menlo,monospace;font-size:20px;border:1px solid rgba(240,234,216,.4);border-radius:4px;padding:3px 10px}
+.sb-t{font-size:13px;font-weight:600}
+.sb-s{font-size:11px;color:#a49f8d;margin-top:2px}
+.swipe-hint{text-align:center;font-size:11px;color:#a3a094;margin-top:16px}
+
+/* --- roll: black contact sheet, 2 large frames with numbers --- */
+#view-roll .grid{background:#1d1d20;gap:10px;padding:12px}
+#view-roll .grid .cell{background:#f8f6f1;padding:5px 5px 16px;aspect-ratio:auto;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+#view-roll .grid .cell img{aspect-ratio:4/3;height:auto}
+#view-roll .grid .cell .fav-mark{right:6px;bottom:3px;color:var(--brass);font-size:13px;filter:none}
+.cell-idx{position:absolute;left:6px;bottom:2px;font-size:9.5px;color:#8a8676;font-family:ui-monospace,Menlo,monospace;pointer-events:none}
+#view-roll:has(.grid.selecting) .grid{background:#26262a}
+#view-roll:has(.grid.selecting) .roll-meta{background:#e9e4d6}
+.grid .cell.sel{outline-color:#f6f4ef}
+.grid .cell.sel .check{background:var(--ink);border-color:var(--ink)}
+.roll-meta{background:#fbf9f4}
+
+/* --- viewer: floating control bar + expiry meta --- */
+.photo-meta{position:absolute;top:calc(var(--safe-t) + 62px);left:0;right:0;text-align:center;font-size:11.5px;letter-spacing:.1em;color:rgba(255,255,255,.85);z-index:5;pointer-events:none;text-shadow:0 1px 4px rgba(0,0,0,.6)}
+#view-photo.ui-hide .photo-meta{opacity:0}
+.photo-meta{transition:opacity .22s ease-out}
+.photo-bar{left:14px;right:14px;bottom:calc(var(--safe-b) + 16px);border-radius:20px;background:rgba(24,24,27,.82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.1);box-shadow:0 10px 28px rgba(0,0,0,.45);padding:11px 6px;justify-content:space-around}
+#btnFav.on{color:#c9a227}
+#btnFav.on #favPath{fill:#c9a227}
+
+/* --- paint: floating panel, one flat row (sample v3 plan B) --- */
+#view-draw .draw-stage{margin-top:calc(var(--safe-t) + 56px)}
+.draw-tools{position:absolute;left:14px;right:14px;bottom:calc(var(--safe-b) + 14px);z-index:5;border-radius:22px;background:rgba(22,22,25,.82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.13);box-shadow:0 10px 28px rgba(0,0,0,.45);padding:13px 18px;justify-content:space-between;gap:10px}
+.color-swatch{width:28px;height:28px;border:2px solid rgba(255,255,255,.85);box-shadow:none}
+.color-pick{width:28px;height:28px}
+.width-row{gap:14px}
+.width-row button{width:30px;height:30px;background:transparent;border-radius:50%}
+.width-row button.on{background:transparent;box-shadow:0 0 0 1.5px rgba(255,255,255,.75)}
+.width-row .wline{border-radius:50%;background:#8e8e89}
+.width-row button[data-w="0"] .wline{width:6px;height:6px!important}
+.width-row button[data-w="1"] .wline{width:11px;height:11px!important}
+.width-row button[data-w="2"] .wline{width:17px;height:17px!important}
+.width-row button.on .wline{background:#f4f4f0}
+.undo-group{background:transparent;border-radius:0;overflow:visible}
+.undo-group .tool-btn,.tool-btn{background:transparent}
+#btnUndo{border-radius:9px}
+#btnRedo{border-radius:9px;margin-left:0;border-left:none}
+#btnClear{background:transparent;color:#8e8e89;padding:6px}
+#btnClear:active{background:rgba(255,255,255,.08)}
+#btnDrawDone{font-weight:700;font-size:15px}
+
+/* --- settings: one flat grouped list, no nesting, no chevrons --- */
+.settings-body{padding-top:2px}
+.set-group{margin-bottom:18px}
+.set-head{font-size:10.5px;letter-spacing:.18em;color:var(--muted-warm);font-weight:600;margin:0 0 7px 2px}
+.slist{background:#fffefa;border:1px solid rgba(60,45,20,.1);border-radius:14px;overflow:hidden}
+.srow{display:flex;align-items:center;gap:12px;padding:12px 13px;border-bottom:1px solid rgba(60,45,20,.08);font-size:14.5px;min-height:54px}
+.srow:last-child{border-bottom:none}
+.disc{width:30px;height:30px;border-radius:50%;background:#efede6;border:1px solid rgba(60,45,20,.1);display:flex;align-items:center;justify-content:center;color:var(--ink);flex:none}
+.disc-brass{color:var(--brass)}
+.srow-main{flex:1;min-width:0;display:block}
+.srow-btn{font-size:14.5px;color:var(--ink);padding:2px 0;text-align:left}
+.srow-btn.danger{color:var(--verm)}
+.srow.danger .disc{color:var(--verm)}
+.srow-note{display:block;font-size:11px;color:var(--muted-warm);margin-top:1px}
+.srow-val{margin-left:auto;font-size:12.5px;color:var(--muted-warm);font-variant-numeric:tabular-nums;flex:none}
+#view-settings .storage-info{color:var(--ink)}
+.srow .storage-info{font-size:14.5px}
+#installGuide{font-size:12px;color:var(--muted-warm);margin-top:6px}
+#view-settings .switch-row{padding:12px 13px}
+#view-settings .switch-row input[type="checkbox"]{background:#cfccc0;margin-left:auto}
+#view-settings .switch-row input[type="checkbox"]:checked{background:var(--ink)}
+#view-settings .switch-row input[type="checkbox"]::after{background:#f6f1e3}
+#btnDayReset{border:none;padding:2px 0;font-size:14.5px;color:var(--ink)}
+.set-version #versionLabel{letter-spacing:.08em}
+
+/* --- shared parts in the new palette --- */
+.swipe-del{background:var(--verm)}
+.dlg-btns button.danger{background:var(--verm)}
+#btnClear{color:#8e8e89}
+.sel-bar button{color:var(--ink)}
+#view-roll .sel-bar button{color:var(--ink)}
+#view-roll:has(.grid.selecting) .sel-bar button{color:#fff}
+/* v0.1.17 fix: the selected width dot must keep its true diameter (the
+   v0.1.10 selected-state scale(1.07) made the 11px dot measure ~12px) */
+.width-row button.on{transform:none}
+/* v0.1.17 fix (from screenshot review): album rows need an opaque paper
+   background — with a transparent card the red swipe-delete layer behind
+   showed through at the row's right edge; and the wrap clips it again
+   (the hero keeps its look without the outer shadow). */
+#view-album .roll-card{background:var(--paper)}
+#view-album .roll-card.hero-card{background:#101012}
+#view-album .swipe-wrap{overflow:hidden}
+.roll-card.hero-card{box-shadow:none}
+/* v0.1.17 fix 2: clip the album swipe layer to a 6px radius so the red
+   delete surface cannot peek out at the hero card's rounded corners */
+#view-album .swipe-wrap{border-radius:6px}

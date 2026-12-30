@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.16';
+const APP_VERSION = '0.1.17';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -24,6 +24,19 @@ function uid() { return Date.now().toString(36) + Math.random().toString(36).sli
 function dayKey(ts) { const d = new Date(ts); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
 function fmtDate(ts) { const d = new Date(ts); return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate(); }
 function fmtDateTime(ts) { if (!ts) return fmtDate(ts); const d = new Date(ts); const p = n => String(n).padStart(2, '0'); return fmtDate(ts) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()); }
+/* relative day labels (v0.1.17): people remember "yesterday", not timestamps */
+const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
+function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
+function relDayLabel(ts) {
+  const d = new Date(ts), now = new Date(), y = new Date(now); y.setDate(now.getDate() - 1);
+  if (sameDay(d, now)) return '今日';
+  if (sameDay(d, y)) return '昨日';
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日（' + WEEKDAYS[d.getDay()] + '）';
+}
+function relTime(ts) { const d = new Date(ts); const p = n => String(n).padStart(2, '0'); return p(d.getHours()) + ':' + p(d.getMinutes()); }
+function relRollName(ts) { const l = relDayLabel(ts); return l === '今日' ? '今日のロール' : l === '昨日' ? '昨日のロール' : l + 'のロール'; }
+const STAR_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M12 3.2l2.6 5.5 6 .7-4.5 4.1 1.2 5.9L12 16.6l-5.3 2.8 1.2-5.9-4.5-4.1 6-.7z" fill="currentColor"/></svg>';
+const CHECK_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 function fileStamp(ts) {
   const d = new Date(ts), p = n => String(n).padStart(2, '0');
   return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
@@ -846,6 +859,7 @@ async function updateCounters(pop) {
     setTimeout(rollCompleteSound, 450);
     setTimeout(() => { if (!rollJustCompleted) updateCounters(); }, 1300); /* now show the new roll's count */
   }
+  document.querySelectorAll('#remainSeg i').forEach((s, i) => s.classList.toggle('off', i >= remain));
   $('#todayRemain').textContent = '今日 あと' + left;
   $('#shutterBtn').disabled = left <= 0 || capturing;
 }
@@ -958,24 +972,45 @@ const renderSeq = { album: 0, board: 0, roll: 0 };
 async function renderAlbum() {
   const token = ++renderSeq.album;
   const list = $('#rollList'); list.innerHTML = '';
-  const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
+  const all = await dbAll('rolls');
+  const rolls = all.filter(r => r.state === 'ready' || r.state === 'developed')
     .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
   if (token !== renderSeq.album) return;
-  if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; return; }
-  let cardIdx = 0;
+  if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; }
+  const expiryHtml = r => {
+    const d = daysLeft(r);
+    if (d <= 1) return '<div class="rc-exp warn"><b>明日まで</b><span>期限が近い</span></div>';
+    if (d === 2) return '<div class="rc-exp warn"><b>あと2日</b><span>残す写真は星へ</span></div>';
+    return '<div class="rc-exp"><b>あと' + d + '日</b></div>';
+  };
+  let cardIdx = 0, lastDay = null, heroUsed = false;
   for (const r of rolls) {
+    const day = relDayLabel(r.developAt);
+    if (day !== lastDay) {
+      lastDay = day;
+      const n = rolls.filter(x => relDayLabel(x.developAt) === day).length;
+      const hd = document.createElement('div'); hd.className = 'day-head';
+      hd.innerHTML = '<span class="day-head-d">' + day + '</span><span class="day-head-n">' + n + 'ロール</span>';
+      list.appendChild(hd);
+    }
     const wrap = document.createElement('div'); wrap.className = 'swipe-wrap';
     wrap.style.animationDelay = Math.min(cardIdx++ * 45, 270) + 'ms';
     const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'swipe-del'; delBtn.textContent = '削除';
     wrap.appendChild(delBtn);
     const card = document.createElement('div'); card.className = 'roll-card'; card.setAttribute('role', 'button');
     if (r.state === 'ready') {
-      card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
-      card.addEventListener('click', async () => {
+      const openHandler = async () => {
         const openRoll = async () => { r.state = 'developed'; await dbPut('rolls', r); currentRollId = r.id; go('roll'); renderRoll(r.id); };
         if (REDUCED || card.classList.contains('opening')) { openRoll(); return; }
-        card.classList.add('opening'); setTimeout(openRoll, 440); /* unseal演出; a second tap skips it */
-      });
+        card.classList.add('opening'); setTimeout(openRoll, 440);
+      };
+      if (!heroUsed) {
+        heroUsed = true; card.classList.add('hero-card');
+        card.innerHTML = '<div class="hero-cap"><div class="hero-d">' + (day === '今日' ? '今日のロール' : day === '昨日' ? '昨日のロール' : day + 'のロール') + '</div><div class="hero-m">8枚 ・ 未開封 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封する</span>';
+      } else {
+        card.innerHTML = '<div class="sealed">8</div><div class="rc-main"><div class="rc-date">' + relTime(r.developAt) + ' のロール</div><div class="rc-sub">未開封 ・ 8枚 ・ あと' + daysLeft(r) + '日</div></div><span class="rc-open">開封</span>';
+      }
+      card.addEventListener('click', openHandler);
     } else {
       let photos = [], cover = null;
       try {
@@ -984,17 +1019,27 @@ async function renderAlbum() {
       } catch (e) { console.error('renderAlbum: cover failed for roll', r.id, e); }
       if (token !== renderSeq.album) return;
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
-      card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
+      card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + relTime(r.developAt) + ' のロール</div><div class="rc-sub">開封済み ・ ' + photos.length + '枚</div></div>' + expiryHtml(r);
       card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
     }
     wrap.appendChild(card);
     attachCardSwipe(wrap, card, r);
     list.appendChild(wrap);
   }
+  const shooting = all.find(r => r.state === 'shooting');
+  if (shooting) {
+    const band = document.createElement('div'); band.className = 'shooting-band';
+    band.innerHTML = '<span class="sb-no">8</span><div><div class="sb-t">撮影中のロール</div><div class="sb-s">あと' + Math.max(0, 8 - (shooting.shotCount || 0)) + '枚で開封できます</div></div>';
+    list.appendChild(band);
+  }
+  if (rolls.length) {
+    const hint = document.createElement('p'); hint.className = 'swipe-hint'; hint.textContent = 'ロールは左へスワイプで削除できます';
+    list.appendChild(hint);
+  }
 }
 
 /* ---------- roll grid ---------- */
-let gridCols = 3, selecting = false; const selected = new Set();
+let gridCols = 2, selecting = false; /* v0.1.17: contact-sheet 2-col default; pinch range unchanged (2-5) */ const selected = new Set();
 $('#btnSelectMode').addEventListener('click', () => {
   selecting = !selecting; selected.clear();
   $('#btnSelectMode').textContent = selecting ? '完了' : '選択';
@@ -1005,12 +1050,12 @@ $('#btnSelectMode').addEventListener('click', () => {
 async function renderRoll(rollId) {
   const token = ++renderSeq.roll;
   const roll = await dbGet('rolls', rollId); if (!roll) { back(); return; }
-  $('#rollTitle').textContent = fmtDateTime(roll.developAt);
-  $('#rollMeta').textContent = fmtDate(roll.developAt) + ' 撮影 ・ あと' + daysLeft(roll) + '日';
+  $('#rollTitle').textContent = relRollName(roll.developAt);
   selecting = false; selected.clear();
   $('#btnSelectMode').textContent = '選択';
   $('#grid').classList.remove('selecting'); $('#selBar').classList.add('hidden');
   const photos = await photosOfRoll(rollId);
+  $('#rollMeta').textContent = photos.length + '枚 ・ あと' + daysLeft(roll) + '日で消えます';
   let cellIdx = 0;
   const grid = $('#grid'); grid.innerHTML = '';
   grid.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
@@ -1024,8 +1069,9 @@ async function renderRoll(rollId) {
       const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
       cell.appendChild(img);
     } else { cell.classList.add('cell-broken'); cell.textContent = '表示できません'; }
-    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h); }
-    const chk = document.createElement('span'); chk.className = 'check'; chk.textContent = '✓'; cell.appendChild(chk);
+    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.innerHTML = STAR_SVG; cell.appendChild(h); }
+    const chk = document.createElement('span'); chk.className = 'check'; chk.innerHTML = CHECK_SVG; cell.appendChild(chk);
+    const idxEl = document.createElement('span'); idxEl.className = 'cell-idx'; idxEl.textContent = String(cellIdx).padStart(2, '0'); cell.appendChild(idxEl);
     cell.addEventListener('click', () => {
       if (selecting) {
         selected.has(p.id) ? selected.delete(p.id) : selected.add(p.id);
@@ -1074,7 +1120,7 @@ $('#btnRollShare').addEventListener('click', async () => {
    single download / ZIP where file sharing is unavailable. */
 /* grid pinch: change column count */
 (() => {
-  const grid = $('#grid'); const ptrs = new Map(); let startDist = 0, startCols = 3;
+  const grid = $('#grid'); const ptrs = new Map(); let startDist = 0, startCols = 2;
   grid.addEventListener('pointerdown', e => { ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (ptrs.size === 2) { const a = [...ptrs.values()]; startDist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y); startCols = gridCols; } });
   grid.addEventListener('pointermove', e => {
     if (!ptrs.has(e.pointerId)) return;
@@ -1148,6 +1194,7 @@ async function showPhoto() {
   if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
+  { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日 ・ 星の写真だけ残ります') : '星の写真だけ残ります'; } }
   $('#btnFav').classList.toggle('on', !!p.favorite);
   renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
@@ -1276,10 +1323,10 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
 async function renderBoard() {
   const token = ++renderSeq.board;
   const board = $('#boardGrid'); board.innerHTML = '';
-  board.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
+  board.style.gridTemplateColumns = 'repeat(3,1fr)'; /* favourites grid unchanged in v0.1.17 */
   const favs = (await dbAll('photos')).filter(p => p.favorite).sort((a, b) => b.capturedAt - a.capturedAt);
   if (token !== renderSeq.board) return;
-  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の ★ でお気に入りに追加できます</span></p>'; return; }
+  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の星マークでお気に入りに追加できます</span></p>'; return; }
   let cellIdx = 0;
   for (const p of favs) {
     let cv = null;
@@ -1294,7 +1341,7 @@ async function renderBoard() {
     } else {
       cell.classList.add('cell-broken'); cell.textContent = '表示できません';
     }
-    const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h);
+    const h = document.createElement('span'); h.className = 'fav-mark'; h.innerHTML = STAR_SVG; cell.appendChild(h);
     board.appendChild(cell);
   }
 }
@@ -1636,13 +1683,13 @@ async function updateStorageInfo() {
   const el = $('#storageInfo'); if (!el) return;
   try {
     const u = await idbUsage();
-    el.textContent = '使用量 約' + fmtBytes(u.bytes) + '（写真 ' + u.count + '枚）';
+    el.textContent = '約' + fmtBytes(u.bytes) + '（写真 ' + u.count + '枚）';
     return;
   } catch (e) {}
   try {
     if (navigator.storage && navigator.storage.estimate) {
       const est = await navigator.storage.estimate();
-      el.textContent = '使用量 約' + fmtBytes(est.usage || 0);
+      el.textContent = '約' + fmtBytes(est.usage || 0);
       return;
     }
   } catch (e) {}
@@ -1821,6 +1868,7 @@ if ('serviceWorker' in navigator) {
 /* ---------- init ---------- */
 (async function init() {
   $('#versionLabel').textContent = '8カメラ ' + APP_VERSION;
+  { const uv = $('#updateVer'); if (uv) uv.textContent = APP_VERSION; }
   await openDB();
   await cleanupExpired();
   currentRoll = await getOrCreateShootingRoll();
