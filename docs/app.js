@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.14';
+const APP_VERSION = '0.1.15';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -1061,21 +1061,16 @@ $('#btnSelFav').addEventListener('click', async () => {
   for (const p of ps) { p.favorite = turnOn; await dbPut('photos', p); }
   renderRoll(currentRollId);
 });
-$('#btnRollZip').addEventListener('click', async () => {
-  const ps = await photosOfRoll(currentRollId); if (!ps.length) return; setBusy(true); try {
-  const entries = [];
-  for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
-  download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
-  } finally { setBusy(false); }
-});
 $('#btnRollShare').addEventListener('click', async () => {
   const ps = await photosOfRoll(currentRollId); if (!ps.length) return;
   shareOrDownload(ps);
 });
 /* sharing entry points: the roll screen's whole-roll share (#btnRollShare,
    restored in v0.1.14 per user request — v0.1.11 had removed it), the roll
-   grid's selection mode (#btnSelShare), the viewer's single-photo share
-   (#btnShare), and whole-roll ZIP (#btnRollZip). The roll share sends the
+   grid's selection mode (#btnSelShare), and the viewer's single-photo
+   share (#btnShare). The roll screen's whole-roll ZIP button was removed
+   in v0.1.15 per user request; ZIP export remains in selection mode. The
+   roll share sends the
    developed, drawing-composited JPEGs via Web Share, falling back to a
    single download / ZIP where file sharing is unavailable. */
 /* grid pinch: change column count */
