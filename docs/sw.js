@@ -1,5 +1,5 @@
-const CACHE = 'eight-camera-v15';
-const ASSETS = ['./', './index.html', './style.css?v=14', './app.js?v=14', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
+const CACHE = 'eight-camera-v16';
+const ASSETS = ['./', './index.html', './style.css?v=15', './app.js?v=15', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });

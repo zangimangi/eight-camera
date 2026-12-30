@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.13';
+const APP_VERSION = '0.1.14';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -304,7 +304,19 @@ document.addEventListener('click', e => {
   if (Date.now() < clickSuppressUntil) { e.stopPropagation(); e.preventDefault(); }
 }, true);
 function addSwipeNav(el, opts) {
-  let sx = 0, sy = 0, tracking = false, pid = null;
+  /* v0.1.14: the swipe is interactive — once a horizontal drag is
+     recognised, the current view follows the finger (directions without
+     a handler get rubber-band resistance). On release the navigation
+     completes if the drag passed the old 70px threshold OR it was a
+     flick (velocity > 0.5px/ms with at least 30px of travel); completion
+     animates the view the rest of the way off from its dragged position
+     (velocity inherited) and only then switches views. Otherwise the
+     view springs back and nothing navigates. The incoming view itself
+     is not dragged in (it still enters with the showView direction
+     animation) — the outgoing view's follow + continuation is the part
+     the finger feels. */
+  let sx = 0, sy = 0, tracking = false, dragging = false, pid = null, samples = [];
+  function clearDrag() { el.style.transition = ''; el.style.transform = ''; el.classList.remove('nav-drag'); }
   el.addEventListener('pointerdown', e => {
     if (pid !== null) { tracking = false; return; } /* second finger: pinch, not a swipe */
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -313,18 +325,50 @@ function addSwipeNav(el, opts) {
     if (opts.exclude && t.closest && t.closest(opts.exclude)) return;
     sx = e.clientX; sy = e.clientY; pid = e.pointerId;
     if (opts.edgeOnly && !(sx <= 28 || (t.closest && t.closest('.bar')))) { pid = null; tracking = false; return; }
-    tracking = true;
+    tracking = true; dragging = false; samples = [{ t: performance.now(), x: e.clientX }];
+  });
+  el.addEventListener('pointermove', e => {
+    if (!tracking || e.pointerId !== pid) return;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+    if (!dragging) {
+      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+      dragging = true; el.classList.add('nav-drag');
+    }
+    samples.push({ t: performance.now(), x: e.clientX });
+    const allowed = (dx < 0 && opts.onLeft) || (dx > 0 && opts.onRight);
+    el.style.transform = 'translateX(' + (allowed ? dx : dx * 0.25) + 'px)';
   });
   el.addEventListener('pointerup', e => {
     if (!tracking || e.pointerId !== pid) { if (e.pointerId === pid) pid = null; return; }
     tracking = false; pid = null;
-    if (Date.now() < navLockUntil) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
-    if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
-    if (dx < 0 && opts.onLeft) { clickSuppressUntil = Date.now() + 400; opts.onLeft(); }
-    if (dx > 0 && opts.onRight) { clickSuppressUntil = Date.now() + 400; opts.onRight(); }
+    if (!dragging) return;
+    dragging = false;
+    if (Date.now() < navLockUntil) { clearDrag(); return; }
+    const now = performance.now();
+    const recent = samples.filter(s => now - s.t <= 120);
+    let vx = 0;
+    if (recent.length >= 2) { const a = recent[0], b = recent[recent.length - 1]; if (b.t > a.t) vx = (b.x - a.x) / (b.t - a.t); }
+    const handler = dx < 0 ? opts.onLeft : opts.onRight;
+    const complete = handler && Math.abs(dx) >= Math.abs(dy) * 1.6 &&
+      (Math.abs(dx) >= 70 || (Math.abs(vx) > 0.5 && Math.abs(dx) >= 30 && Math.sign(vx) === Math.sign(dx)));
+    if (complete) {
+      clickSuppressUntil = Date.now() + 400;
+      const W = el.clientWidth || window.innerWidth;
+      const target = (dx < 0 ? -1 : 1) * W;
+      const remaining = Math.abs(target - dx);
+      const dur = REDUCED ? 0 : Math.max(80, Math.min(260, remaining / Math.max(Math.abs(vx), 0.9)));
+      el.style.transition = 'transform ' + dur + 'ms cubic-bezier(.22,.61,.21,1)';
+      el.style.transform = 'translateX(' + target + 'px)';
+      setTimeout(() => { clearDrag(); handler(); }, dur + 20);
+    } else {
+      el.style.transition = REDUCED ? '' : 'transform .3s cubic-bezier(.34,1.35,.44,1)';
+      el.style.transform = 'translateX(0px)';
+      if (Math.abs(dx) > 8) clickSuppressUntil = Date.now() + 300;
+      setTimeout(clearDrag, REDUCED ? 0 : 320);
+    }
   });
-  const cancel = e => { if (e.pointerId === pid) { pid = null; tracking = false; } };
+  const cancel = e => { if (e.pointerId === pid) { pid = null; if (dragging) { el.style.transition = 'transform .3s cubic-bezier(.34,1.35,.44,1)'; el.style.transform = 'translateX(0px)'; setTimeout(clearDrag, 320); } tracking = false; dragging = false; } };
   el.addEventListener('pointercancel', cancel);
 }
 /* camera: swipe left on the finder goes to the album (controls excluded) */
@@ -374,6 +418,7 @@ $('#btnConfirmYes').addEventListener('click', () => { closeDlg(); if (confirmCb)
 /* ---------- camera ---------- */
 const video = $('#finder');
 let stream = null, capturing = false, audioCtx = null, rollJustCompleted = false;
+let shootLeft = DAY_LIMIT; /* cached shots-left-today, refreshed by updateCounters; lets the shutter guard decide synchronously */
 async function startCamera() {
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
@@ -481,21 +526,49 @@ function isBlankCanvas(cv) {
 }
 function shutterSound() {
   /* sound setting (v0.1.11): off means no shutter sound at all; the haptic
-     tick is not a sound and stays */
+     tick is not a sound and stays.
+     v0.1.14: two-stage mechanical sound, replacing the old flat
+     "white noise x2 through a highpass" electronic click.
+       stage 1 (at 0ms): band-limited noise (lowpass 650Hz) + a decaying
+         140Hz sine — the low "thock" of the shutter body.
+       stage 2 (at +80ms): a short, quieter high-band noise burst
+         (highpass 2600Hz) — the curtain closing, completing a "ka-sha".
+     The schedule is published on window.__shutterSchedule so automated
+     verification can check the stage timing / bands without a microphone. */
   if (settings.shutterSound === false) { if (navigator.vibrate) navigator.vibrate(12); return; }
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
     const t = audioCtx.currentTime;
-    [0, 0.07].forEach((off, i) => {
-      const len = audioCtx.sampleRate * 0.03;
-      const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const sr = audioCtx.sampleRate;
+    const noiseBuf = dur => {
+      const buf = audioCtx.createBuffer(1, Math.ceil(sr * dur), sr);
       const d = buf.getChannelData(0);
-      for (let j = 0; j < len; j++) d[j] = (Math.random() * 2 - 1) * (1 - j / len);
-      const src = audioCtx.createBufferSource(); src.buffer = buf;
-      const f = audioCtx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = i ? 900 : 1800;
-      const g = audioCtx.createGain(); g.gain.value = 0.5;
-      src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start(t + off);
-    });
+      for (let j = 0; j < d.length; j++) { const k = 1 - j / d.length; d[j] = (Math.random() * 2 - 1) * k * k; }
+      return buf;
+    };
+    const stage = (at, dur, type, freq, peak) => {
+      const src = audioCtx.createBufferSource(); src.buffer = noiseBuf(dur);
+      const f = audioCtx.createBiquadFilter(); f.type = type; f.frequency.value = freq;
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(peak, t + at);
+      g.gain.exponentialRampToValueAtTime(0.001, t + at + dur);
+      src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start(t + at);
+    };
+    /* stage 1: low body resonance */
+    stage(0, 0.09, 'lowpass', 650, 0.55);
+    const osc = audioCtx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 140;
+    const og = audioCtx.createGain();
+    og.gain.setValueAtTime(0.32, t);
+    og.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+    osc.connect(og); og.connect(audioCtx.destination); osc.start(t); osc.stop(t + 0.09);
+    /* stage 2: curtain close, 80ms later, shorter and quieter */
+    stage(0.08, 0.04, 'highpass', 2600, 0.22);
+    window.__shutterSchedule = { version: '0.1.14', stages: [
+      { at: 0, kind: 'noise', filter: 'lowpass', freq: 650, dur: 0.09, peak: 0.55 },
+      { at: 0, kind: 'sine', freq: 140, dur: 0.085, peak: 0.32 },
+      { at: 0.08, kind: 'noise', filter: 'highpass', freq: 2600, dur: 0.04, peak: 0.22 }
+    ] };
     if (navigator.vibrate) navigator.vibrate(12);
   } catch (e) {}
 }
@@ -611,6 +684,20 @@ function shutterTrigger() {
   const now = Date.now();
   if (now - lastTrigger < 450) return;
   lastTrigger = now;
+  /* v0.1.14 bug fix: when no shot can be taken (day limit reached, roll
+     already full, or a capture is in flight), the press feedback used to
+     fire anyway — shutterTrigger played the sound / blackout / flash /
+     film-advance first and capture() only discovered afterwards that it
+     could not shoot, so an exhausted camera still "acted" the shot. Now
+     the blocked state is decided BEFORE any feedback: no sound, no
+     blackout, no flash, no advance — only the disabled look (the button
+     is :disabled, greyed) plus, at the day limit, the plain message. */
+  if (capturing) return;
+  if (!currentRoll || currentRoll.shotCount >= 8 || shootLeft <= 0) {
+    if (shootLeft <= 0) showCamMsg('今日はもう撮れません');
+    diag('shutter blocked: no shot available');
+    return;
+  }
   diag('shutter pressed');
   pressFeedback();
   /* iOS plays back most reliably when play() is called inside the user-gesture flow */
@@ -619,6 +706,42 @@ function shutterTrigger() {
 }
 $('#shutterBtn').addEventListener('pointerup', shutterTrigger);
 $('#shutterBtn').addEventListener('click', shutterTrigger);
+/* shutter press travel (v0.1.14): the dome starts sinking on pointerdown
+   (not just :active), reaches its deepest point while the shot fires on
+   pointerup — so sound / blackout / capture are in sync with the bottom
+   of the travel — and springs back with a slight overshoot over ~300ms
+   once the finger lifts. Rapid presses clear the pending release first,
+   so the animation restarts cleanly instead of stacking. This listener
+   is registered AFTER shutterTrigger's pointerup, so the shot (and its
+   feedback) fires before the release animation begins. */
+(() => {
+  const btn = $('#shutterBtn');
+  let releaseTimer = null;
+  btn.addEventListener('pointerdown', () => {
+    /* no press travel when no shot can be taken (v0.1.14): the disabled /
+       blocked shutter stays visually still instead of sinking */
+    if (btn.disabled || capturing || shootLeft <= 0 || !currentRoll || currentRoll.shotCount >= 8) return;
+    clearTimeout(releaseTimer);
+    btn.classList.remove('releasing');
+    btn.classList.add('pressing');
+    /* warm the AudioContext inside the press gesture so the two-stage
+       shutter sound can start without latency at fire time (the context
+       is still only ever created/resumed on this pre-capture path) */
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) {}
+  });
+  const release = () => {
+    if (!btn.classList.contains('pressing')) return;
+    btn.classList.remove('pressing');
+    btn.classList.add('releasing');
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => btn.classList.remove('releasing'), 340);
+  };
+  btn.addEventListener('pointerup', release);
+  btn.addEventListener('pointercancel', release);
+})();
 /* fallback: when getUserMedia is unavailable (e.g. home-screen PWA), shoot via the OS camera through a capture file input */
 $('#btnFileShot').addEventListener('click', async () => {
   if (!currentRoll) return;
@@ -662,20 +785,35 @@ $('#fileCapture').addEventListener('change', async e => {
 });
 async function updateCounters(pop) {
   if (!currentRoll) return;
-  const remain = 8 - currentRoll.shotCount;
+  /* v0.1.14 bug fix — the counter used to show the NEW roll's remaining
+     count the instant a roll was finished (savePhoto swaps currentRoll
+     to a fresh roll before updateCounters runs), so right after using a
+     roll up the display read "8 / 8" again, indistinguishable from a
+     fresh roll; and at the day limit it still read 8 even though no
+     shot could be taken. Now:
+       - the displayed remainder is min(roll remainder, today's left),
+         so at the day limit it reads 0;
+       - on the update right after a roll completes, it holds 0 (the
+         finished roll) through the completion glow/toast, then re-renders
+         with the new roll's count. */
+  const left = Math.max(0, DAY_LIMIT - await todayCount());
+  shootLeft = left;
+  const completedNow = rollJustCompleted;
+  let remain = Math.min(8 - currentRoll.shotCount, left);
+  if (completedNow) remain = 0;
   const el = $('#remainCount');
   el.textContent = remain;
   el.classList.toggle('last', remain === 1);
   if (pop) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
-  if (rollJustCompleted) {
+  if (completedNow) {
     rollJustCompleted = false;
     const cw = document.querySelector('.counter-window');
     cw.classList.remove('complete'); void cw.offsetWidth; cw.classList.add('complete');
     setTimeout(() => cw.classList.remove('complete'), 1200);
     showCamMsg('ロールが完成しました');
+    setTimeout(() => { if (!rollJustCompleted) updateCounters(); }, 1300); /* now show the new roll's count */
   }
-  const left = DAY_LIMIT - await todayCount();
-  $('#todayRemain').textContent = '今日 あと' + Math.max(0, left);
+  $('#todayRemain').textContent = '今日 あと' + left;
   $('#shutterBtn').disabled = left <= 0 || capturing;
 }
 const FLASH_LABELS = { on: 'オン', off: 'オフ', auto: 'オート' };
@@ -896,9 +1034,16 @@ $('#btnRollZip').addEventListener('click', async () => {
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
   } finally { setBusy(false); }
 });
-/* sharing entry points (v0.1.11): the roll grid's selection mode (#btnSelShare)
-   and the viewer's single-photo share (#btnShare) only. The old roll-level
-   share button/sheet on the grid screen was removed per user request. */
+$('#btnRollShare').addEventListener('click', async () => {
+  const ps = await photosOfRoll(currentRollId); if (!ps.length) return;
+  shareOrDownload(ps);
+});
+/* sharing entry points: the roll screen's whole-roll share (#btnRollShare,
+   restored in v0.1.14 per user request — v0.1.11 had removed it), the roll
+   grid's selection mode (#btnSelShare), the viewer's single-photo share
+   (#btnShare), and whole-roll ZIP (#btnRollZip). The roll share sends the
+   developed, drawing-composited JPEGs via Web Share, falling back to a
+   single download / ZIP where file sharing is unavailable. */
 /* grid pinch: change column count */
 (() => {
   const grid = $('#grid'); const ptrs = new Map(); let startDist = 0, startCols = 3;
@@ -920,7 +1065,38 @@ $('#btnRollZip').addEventListener('click', async () => {
 const stage = $('#photoStage'), photoImg = $('#photoImg'), photoDraw = $('#photoDraw');
 let pv = { scale: 1, tx: 0, ty: 0 };
 let drawObjUrl = null;
-function applyPv() { const t = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; photoImg.style.transform = t; photoDraw.style.transform = t; }
+/* neighbour peek (v0.1.14): the previous / next photos sit one stage-width
+   away on either side and slide in WITH the finger while dragging, instead
+   of only appearing after the release-time cut. Their images are rendered
+   (processed + drawing overlay) as soon as a photo is shown, so the peek
+   is ready before the user starts to drag. */
+const peekSlots = {
+  prev: { img: $('#photoImgPrev'), draw: $('#photoDrawPrev'), url: null },
+  next: { img: $('#photoImgNext'), draw: $('#photoDrawNext'), url: null }
+};
+function peekOffset() { return stage.clientWidth + 20; }
+function applyPeek() {
+  for (const dir of [-1, 1]) {
+    const s = dir < 0 ? peekSlots.prev : peekSlots.next;
+    const t = 'translate(-50%,-50%) translate(' + (pv.tx + dir * peekOffset()) + 'px,' + pv.ty + 'px)';
+    s.img.style.transform = t; s.draw.style.transform = t;
+  }
+}
+function applyPv() { const t = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; photoImg.style.transform = t; photoDraw.style.transform = t; applyPeek(); }
+async function renderPeek(dir) {
+  const s = dir < 0 ? peekSlots.prev : peekSlots.next;
+  const p = photoCtx.list[photoCtx.idx + dir];
+  if (!p) { s.img.removeAttribute('src'); s.img.style.display = 'none'; s.draw.style.display = 'none'; return; }
+  try {
+    const cv = await processedCanvas(p);
+    if (!photoCtx.list[photoCtx.idx + dir] || photoCtx.list[photoCtx.idx + dir].id !== p.id) return; /* moved on */
+    s.img.src = cv.toDataURL('image/jpeg', 0.92); s.img.style.display = '';
+    if (s.url) { URL.revokeObjectURL(s.url); s.url = null; }
+    if (p.drawingBlob) { s.url = URL.createObjectURL(p.drawingBlob); s.draw.src = s.url; s.draw.style.display = ''; }
+    else { s.draw.removeAttribute('src'); s.draw.style.display = 'none'; }
+    applyPv();
+  } catch (e) { s.img.style.display = 'none'; s.draw.style.display = 'none'; }
+}
 async function openPhoto(list, idx, rollId) {
   photoCtx = { list, idx, rollId };
   pendingZoom = !!lastCellRect;
@@ -945,6 +1121,7 @@ async function showPhoto() {
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
   $('#btnFav').classList.toggle('on', !!p.favorite);
+  renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
 function stepPhoto(d) {
   const n = photoCtx.idx + d;
@@ -985,14 +1162,32 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
   stage.addEventListener('pointercancel', e => { active.delete(e.pointerId); if (!active.size) multi = false; });
 })();
 (() => {
+  /* v0.1.14 interactive paging: at scale 1 the photo follows the finger
+     1:1 and the neighbour peeks in from the side (renderPeek). On release
+     the page completes when the drag passed 35% of the stage width OR
+     the flick velocity passed 0.5px/ms; completion animates the rest of
+     the way from the release position at a duration derived from the
+     flick velocity (velocity inheritance). Otherwise the photo springs
+     back. Dragging against an edge with no neighbour gets resistance. */
   const ptrs = new Map(); let startDist = 0, startScale = 1, downX = 0, downY = 0, moved = false;
+  let samples = [], paging = false;
+  const allImgs = () => [photoImg, photoDraw, peekSlots.prev.img, peekSlots.prev.draw, peekSlots.next.img, peekSlots.next.draw];
+  function setTrans(css) { for (const el of allImgs()) el.style.transition = css; }
+  function velocity() {
+    const now = performance.now();
+    const recent = samples.filter(s => now - s.t <= 120);
+    if (recent.length < 2) return 0;
+    const a = recent[0], b = recent[recent.length - 1];
+    return b.t > a.t ? (b.x - a.x) / (b.t - a.t) : 0;
+  }
   stage.addEventListener('pointerdown', e => {
+    if (paging) return;
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (ptrs.size === 1) { downX = e.clientX; downY = e.clientY; moved = false; }
+    if (ptrs.size === 1) { downX = e.clientX; downY = e.clientY; moved = false; samples = [{ t: performance.now(), x: e.clientX }]; setTrans('none'); }
     if (ptrs.size === 2) { const a = [...ptrs.values()]; startDist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y); startScale = pv.scale; }
   });
   stage.addEventListener('pointermove', e => {
-    if (!ptrs.has(e.pointerId)) return;
+    if (!ptrs.has(e.pointerId) || paging) return;
     const prev = ptrs.get(e.pointerId);
     const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1003,24 +1198,50 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
     } else if (ptrs.size === 1 && pv.scale > 1) {
       pv.tx += dx; pv.ty += dy; applyPv();
     } else if (ptrs.size === 1 && pv.scale === 1 && moved) {
-      /* swipe follows the finger (with resistance); the neighbour slides in on release via stepPhoto */
-      pv.tx = (e.clientX - downX) * 0.5; pv.ty = (e.clientY - downY) * 0.22; applyPv();
+      samples.push({ t: performance.now(), x: e.clientX });
+      const rawX = e.clientX - downX, rawY = e.clientY - downY;
+      const hasNext = photoCtx.idx < photoCtx.list.length - 1, hasPrev = photoCtx.idx > 0;
+      /* 1:1 follow where a neighbour exists; rubber-band resistance at the ends */
+      pv.tx = (rawX < 0 && !hasNext) || (rawX > 0 && !hasPrev) ? rawX * 0.35 : rawX;
+      pv.ty = rawY * 0.22; applyPv();
     }
   });
   stage.addEventListener('pointerup', e => {
     ptrs.delete(e.pointerId);
-    if (ptrs.size) return;
-    /* no double-tap zoom (v0.1.9): a second quick tap does nothing here;
-       zoom is pinch only, handled in pointermove above */
-    if (pv.scale === 1 && (pv.tx || pv.ty)) { pv.tx = 0; pv.ty = 0; photoImg.classList.add('snap'); photoDraw.classList.add('snap'); applyPv(); setTimeout(() => { photoImg.classList.remove('snap'); photoDraw.classList.remove('snap'); }, 240); }
-    if (!moved) return;
-    const dx = e.clientX - downX, dy = e.clientY - downY;
-    if (pv.scale === 1) {
-      if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.4) { back(); return; }
-      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) stepPhoto(dx < 0 ? 1 : -1);
+    if (ptrs.size || paging) return;
+    /* no double-tap zoom (v0.1.9): zoom is pinch only, handled above */
+    if (pv.scale > 1) {
+      if (pv.tx || pv.ty) { pv.tx = 0; pv.ty = 0; photoImg.classList.add('snap'); photoDraw.classList.add('snap'); applyPv(); setTimeout(() => { photoImg.classList.remove('snap'); photoDraw.classList.remove('snap'); }, 240); }
+      return;
     }
+    if (!moved) { setTrans(''); return; }
+    const dx = e.clientX - downX, dy = e.clientY - downY;
+    if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.4) { pv.tx = 0; pv.ty = 0; setTrans(''); applyPv(); back(); return; }
+    const dir = dx < 0 ? 1 : -1;
+    const has = dir === 1 ? photoCtx.idx < photoCtx.list.length - 1 : photoCtx.idx > 0;
+    const vx = velocity();
+    const W = stage.clientWidth;
+    const complete = has && Math.abs(dx) > Math.abs(dy) * 1.4 &&
+      (Math.abs(pv.tx) > W * 0.35 || (Math.abs(vx) > 0.5 && Math.abs(dx) > 30 && Math.sign(vx) === Math.sign(dx)));
+    if (complete) {
+      paging = true;
+      const target = dir === 1 ? -peekOffset() : peekOffset();
+      const remaining = Math.abs(target - pv.tx);
+      const dur = REDUCED ? 0 : Math.max(110, Math.min(320, remaining / Math.max(Math.abs(vx), 0.7)));
+      setTrans('transform ' + dur + 'ms cubic-bezier(.22,.61,.21,1)');
+      pv.tx = target; pv.ty = 0; applyPv();
+      setTimeout(() => { setTrans(''); paging = false; stepPhoto(dir); }, dur + 24);
+    } else if (pv.tx || pv.ty) {
+      /* spring back to centre */
+      setTrans(REDUCED ? '' : 'transform .3s cubic-bezier(.34,1.4,.44,1)');
+      pv.tx = 0; pv.ty = 0; applyPv();
+      setTimeout(() => setTrans(''), 320);
+    } else setTrans('');
   });
-  stage.addEventListener('pointercancel', e => ptrs.delete(e.pointerId));
+  stage.addEventListener('pointercancel', e => {
+    ptrs.delete(e.pointerId);
+    if (!ptrs.size && !paging && pv.scale === 1 && (pv.tx || pv.ty)) { setTrans('transform .3s cubic-bezier(.34,1.4,.44,1)'); pv.tx = 0; pv.ty = 0; applyPv(); setTimeout(() => setTrans(''), 320); }
+  });
 })();
 
 /* ---------- favourites (star grid; same look/feel as the roll grid) ---------- */
@@ -1143,20 +1364,51 @@ async function openDraw(photo) {
 function strokeSegment(ctx, s, i, final) {
   const n = s.points.length;
   const a = s.points[i - 1], b = s.points[i];
-  const taperIn = Math.min(1, i / 6);
-  const taperOut = final ? Math.min(1, (n - i) / 6) : 1;
+  /* smoothed (Chaikin) points carry `oi`, their fractional index in the
+     RAW stroke: taper is computed from the raw index, so the final
+     redraw's width at any point along the stroke matches the live
+     preview's width there (the v0.1.12 no-fattening rule survives
+     smoothing, which otherwise inflates the point count) */
+  const ib = (b.oi != null ? b.oi : i);
+  const nRaw = s.nRaw != null ? s.nRaw : n;
+  const taperIn = Math.min(1, ib / 6);
+  const taperOut = final ? Math.min(1, (nRaw - ib) / 6) : 1;
   const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
   ctx.lineWidth = Math.max(0.6, PEN_WIDTHS[s.w] * b.w * taper);
   ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
   ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
 }
+/* Chaikin corner cutting (v0.1.14 paint smoothing): two iterations turn
+   the raw polyline's corners into short arcs, with widths interpolated
+   the same way as positions. Applied ONLY to the final redraw — the live
+   preview keeps drawing the raw points, but it now receives coalesced
+   events plus interpolated sub-points (see the pointermove handler), so
+   its point spacing is already fine and the final smoothing only rounds
+   corners; it never widens the line (widths are lerped, not maxed) and
+   adds no bleed (still a single opaque pass). */
+function chaikinPoints(points) {
+  let pts = points.map((p, i) => ({ x: p.x, y: p.y, w: p.w, oi: i }));
+  for (let iter = 0; iter < 2; iter++) {
+    if (pts.length < 3) break;
+    const out = [pts[0]];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      out.push({ x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25, w: a.w * 0.75 + b.w * 0.25, oi: a.oi * 0.75 + b.oi * 0.25 });
+      out.push({ x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75, w: a.w * 0.25 + b.w * 0.75, oi: a.oi * 0.25 + b.oi * 0.75 });
+    }
+    out.push(pts[pts.length - 1]);
+    pts = out;
+  }
+  return pts;
+}
 function strokePath(ctx, s, final = true) {
-  const n = s.points.length; if (n < 2) return;
+  if (s.points.length < 2) return;
   ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   /* no bleed: a single fully opaque, crisp pass only — no halo, no shadow,
      no blurred underlay. Taper (entry/exit) and speed/pressure width stay. */
   ctx.globalAlpha = 1; ctx.shadowBlur = 0;
-  for (let i = 1; i < n; i++) strokeSegment(ctx, s, i, final);
+  const eff = final && s.points.length >= 4 ? { color: s.color, w: s.w, points: chaikinPoints(s.points), nRaw: s.points.length } : s;
+  for (let i = 1; i < eff.points.length; i++) strokeSegment(ctx, eff, i, final);
 }
 function redrawStrokes() {
   drawCtx.clearRect(0, 0, drawCv.width, drawCv.height);
@@ -1227,6 +1479,16 @@ function clampDrawPan() {
       return;
     }
     if (!curStroke || blocked) return;
+    /* v0.1.14 paint latency / smoothness: process every coalesced event
+       the browser batched into this pointermove (the raw handler used to
+       see only the last one, dropping the points in between — a visible
+       cause of both lag and angular, jumping lines), and subdivide long
+       jumps into interpolated sub-points so fast strokes stay dense. */
+    const evs = (typeof e.getCoalescedEvents === 'function' && e.getCoalescedEvents().length) ? e.getCoalescedEvents() : [e];
+    for (const ev of evs) addDrawPoint(ev);
+  });
+  function addDrawPoint(e) {
+    if (!curStroke) return;
     const p = canvasPos(e);
     const now = performance.now();
     const dist = Math.hypot(p.x - last.x, p.y - last.y) * drawCv.width;
@@ -1237,13 +1499,17 @@ function clampDrawPan() {
     if (e.pressure && e.pressure > 0) f *= 0.45 + e.pressure * 0.9;
     const prevW = curStroke.points[curStroke.points.length - 1].w;
     const w = prevW + (f - prevW) * 0.45;
-    curStroke.points.push({ x: p.x, y: p.y, w });
-    // draw only the newest segment, with its absolute index so the width
-    // matches the final redraw exactly (no fattening on pointer-up)
+    const steps = dist >= 10 ? Math.min(4, Math.floor(dist / 8)) : 1;
     drawCtx.strokeStyle = curStroke.color; drawCtx.lineCap = 'round'; drawCtx.lineJoin = 'round'; drawCtx.globalAlpha = 1; drawCtx.shadowBlur = 0;
-    strokeSegment(drawCtx, curStroke, curStroke.points.length - 1, false);
+    for (let k = 1; k <= steps; k++) {
+      const ip = { x: last.x + (p.x - last.x) * k / steps, y: last.y + (p.y - last.y) * k / steps, w: prevW + (w - prevW) * k / steps };
+      curStroke.points.push(ip);
+      // draw only the newest segment, with its absolute index so the width
+      // matches the final redraw (no fattening on pointer-up)
+      strokeSegment(drawCtx, curStroke, curStroke.points.length - 1, false);
+    }
     last = p; lastT = now;
-  });
+  }
   const endPointer = e => {
     ptrs.delete(e.pointerId);
     if (pinch && ptrs.size < 2) pinch = null;
