@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.31';
+const APP_VERSION = '0.1.32';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -46,7 +46,6 @@ function relDayLabel(ts) {
 }
 function relTime(ts) { const d = new Date(ts); const p = n => String(n).padStart(2, '0'); return p(d.getHours()) + ':' + p(d.getMinutes()); }
 function relRollName(ts) { const l = relDayLabel(ts); return l === '今日' ? '今日のロール' : l === '昨日' ? '昨日のロール' : l + 'のロール'; }
-const STAR_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M12 3.2l2.6 5.5 6 .7-4.5 4.1 1.2 5.9L12 16.6l-5.3 2.8 1.2-5.9-4.5-4.1 6-.7z" fill="currentColor"/></svg>';
 const CHECK_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 function fileStamp(ts) {
   const d = new Date(ts), p = n => String(n).padStart(2, '0');
@@ -296,38 +295,27 @@ async function getOrCreateShootingRoll() {
   }
   return r;
 }
-/* ---------- favourite preservation (v0.1.13) ----------
-   A favourite is "detached" (permanent) once its roll is gone: either its
-   rollId was already nulled by an older version, or the roll record no
-   longer exists. Deletion flows NEVER rewrite a favourite's record.
-   Until v0.1.12 they detached favourites by re-putting the record with
-   rollId=null — and re-storing a record re-clones its photo Blob through
-   IndexedDB. On the user's iPhone that re-store is what left favourites
-   as star-marked "表示できません" placeholders after "delete
-   non-favourites": the record (and its star) survived, the image did not
-   (the same flows were verified byte-for-byte in Chromium, where the
-   re-store is harmless — the hazard is in the iOS storage layer).
-   Leaving the record completely untouched keeps the stored Blob exactly
-   as it was written at capture time. */
-/* read-back check: the record exists and its photo Blob still decodes */
-async function verifyFavoriteIntact(id) {
-  const rec = await dbGet('photos', id);
-  if (!rec || !rec.blob || !(rec.blob.size > 0)) return false;
-  try { const b = await createImageBitmap(rec.blob); const ok = b.width > 0; b.close(); return ok; }
-  catch (e) { return false; }
-}
+/* ---------- expiry cleanup ----------
+   v0.1.32: the favourites feature was removed, so expiry now applies to
+   every photo with no exceptions. A photo whose roll no longer exists
+   (an orphan left over from the favourites era, when starred photos
+   survived their roll) is unreachable in the UI and is deleted once it
+   is older than the view window. Legacy `favorite` fields on existing
+   records are simply ignored. */
 async function cleanupExpired() {
   const now = Date.now(); const rolls = await dbAll('rolls');
+  const rollIds = new Set(rolls.map(r => r.id));
   for (const r of rolls) {
     if ((r.state === 'ready' || r.state === 'developed') && r.developAt && now - r.developAt > VIEW_MS()) {
       const photos = await photosOfRoll(r.id);
-      for (const p of photos) {
-        /* favourites are left untouched (see the note above): deleting the
-           roll record is what detaches them */
-        if (!p.favorite) await dbDel('photos', p.id);
-      }
+      for (const p of photos) await dbDel('photos', p.id);
       await dbDel('rolls', r.id);
+      rollIds.delete(r.id);
     }
+  }
+  const photos = await dbAll('photos');
+  for (const p of photos) {
+    if ((!p.rollId || !rollIds.has(p.rollId)) && now - p.capturedAt > VIEW_MS()) await dbDel('photos', p.id);
   }
 }
 async function todayCount() {
@@ -366,7 +354,6 @@ function back() {
   if (top === 'camera') updateCounters();
   if (top === 'album') renderAlbum();
   if (top === 'roll') renderRoll(currentRollId);
-  if (top === 'board') renderBoard();
 }
 document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', back));
 
@@ -452,23 +439,16 @@ addSwipeNav($('#view-camera'), {
   exclude: 'button, .cam-top, .cam-bottom, #firstNotice, #camError, #camToast',
   onLeft: () => { go('album'); renderAlbum(); }
 });
-/* album: swipe on the header / list background — left to favourites, right back
-   to the camera. Roll cards are excluded: their left swipe is row delete. */
+/* album: swipe right on the header / list background goes back to the
+   camera. Roll cards are excluded: their left swipe is row delete. */
 addSwipeNav($('#view-album'), {
   exclude: '.roll-card, .swipe-del, button',
-  onLeft: () => { go('board'); renderBoard(); },
   onRight: () => back()
 });
 /* roll grid: back-swipe from the left edge or the header only (grid body keeps
    scroll / pinch / tap) */
 addSwipeNav($('#view-roll'), {
   exclude: 'button, #selBar',
-  edgeOnly: true,
-  onRight: () => back()
-});
-/* favourites: back-swipe from the left edge or the header only */
-addSwipeNav($('#view-board'), {
-  exclude: 'button',
   edgeOnly: true,
   onRight: () => back()
 });
@@ -717,7 +697,7 @@ function pressFeedback() {
 /* shared save path: used by the live capture and the file-input fallback alike */
 async function savePhoto(blob, useFlash) {
   const idx = currentRoll.shotCount + 1;
-  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], favorite: false, flashUsed: useFlash };
+  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], flashUsed: useFlash };
   await dbPut('photos', photo);
   currentRoll.shotCount = idx;
   if (idx >= 8) { rollJustCompleted = true;
@@ -1179,39 +1159,24 @@ $('#btnNoticeClose').addEventListener('click', () => { settings.seen = true; sav
 /* ---------- album ---------- */
 let currentRollId = null;
 $('#btnAlbum').addEventListener('click', () => { go('album'); renderAlbum(); });
-$('#btnBoard').addEventListener('click', () => { go('board'); renderBoard(); });
 function daysLeft(roll) {
   const ms = roll.developAt + VIEW_MS() - Date.now();
   return Math.max(0, Math.ceil(ms / (24 * 3600 * 1000)));
 }
-/* Roll deletion that keeps favourites: starred photos stay in the
-   favourites screen. Their records are NOT rewritten (v0.1.13, see the
-   favourite-preservation note at cleanupExpired): deleting the roll
-   record is what detaches them. Everything else in the roll is deleted. */
-async function deleteRollKeepFavorites(roll) {
+/* Roll deletion: every photo in the roll is deleted with the roll
+   record (v0.1.32: no favourites exemption remains). */
+async function deleteRoll(roll) {
   const photos = await photosOfRoll(roll.id);
-  for (const p of photos) {
-    if (!p.favorite) await dbDel('photos', p.id);
-  }
+  for (const p of photos) await dbDel('photos', p.id);
   await dbDel('rolls', roll.id);
 }
 function confirmDeleteRoll(roll, after) {
   (async () => {
     const photos = await photosOfRoll(roll.id);
-    const favIds = photos.filter(p => p.favorite).map(p => p.id);
-    const favN = favIds.length;
-    const detail = photos.length + '枚の写真を削除します。' +
-      (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') +
-      ' 元に戻せません。';
+    const detail = photos.length + '枚の写真を削除します。元に戻せません。';
     askConfirm(fmtDateTime(roll.developAt) + ' のロールを削除しますか？', '削除', async () => {
-      await deleteRollKeepFavorites(roll);
+      await deleteRoll(roll);
       if (after) after();
-      /* the favourites were never rewritten, but verify they still decode;
-         a failure here means the data was already damaged before this
-         deletion — say so instead of letting it surface as a placeholder */
-      let bad = 0;
-      for (const id of favIds) { if (!(await verifyFavoriteIntact(id))) bad++; }
-      if (bad) showAppMsg('お気に入り ' + bad + '枚の画像データを確認できませんでした', true);
     }, detail);
   })();
 }
@@ -1261,7 +1226,7 @@ function attachCardSwipe(wrap, card, roll) {
     confirmDeleteRoll(roll, () => renderAlbum());
   });
 }
-/* Render guards (v0.1.12): album / favourites / roll grid are re-rendered
+/* Render guards (v0.1.12): album / roll grid are re-rendered
    from many paths (go, back, swipe nav, delete flows), and each render is
    async. Two failure modes made the screens come up blank intermittently:
    (1) one bad photo (e.g. an undecodable blob) let processedCanvas throw
@@ -1269,7 +1234,7 @@ function attachCardSwipe(wrap, card, roll) {
    (2) overlapping renders interleaved clear/append and wiped each other.
    So every render takes a token (a stale render stops appending) and every
    item is isolated in try/catch with a placeholder fallback. */
-const renderSeq = { album: 0, board: 0, roll: 0 };
+const renderSeq = { album: 0, roll: 0 };
 async function renderAlbum() {
   const token = ++renderSeq.album;
   const list = $('#rollList'); list.innerHTML = '';
@@ -1281,7 +1246,7 @@ async function renderAlbum() {
   const expiryHtml = r => {
     const d = daysLeft(r);
     if (d <= 1) return '<div class="rc-exp warn"><b>明日まで</b><span>期限が近い</span></div>';
-    if (d === 2) return '<div class="rc-exp warn"><b>あと2日</b><span>残す写真は星へ</span></div>';
+    if (d === 2) return '<div class="rc-exp warn"><b>あと2日</b><span>期限が近い</span></div>';
     return '<div class="rc-exp"><b>あと' + d + '日</b></div>';
   };
   let cardIdx = 0, lastDay = null, heroUsed = false;
@@ -1366,7 +1331,6 @@ async function renderRoll(rollId) {
       const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
       cell.appendChild(img);
     } else { cell.classList.add('cell-broken'); cell.textContent = '表示できません'; }
-    if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.innerHTML = STAR_SVG; cell.appendChild(h); }
     const chk = document.createElement('span'); chk.className = 'check'; chk.innerHTML = CHECK_SVG; cell.appendChild(chk);
     const idxEl = document.createElement('span'); idxEl.className = 'cell-idx'; idxEl.textContent = String(cellIdx).padStart(2, '0'); cell.appendChild(idxEl);
     cell.addEventListener('click', () => {
@@ -1396,12 +1360,6 @@ $('#btnSelZip').addEventListener('click', async () => {
   for (const p of ps) entries.push({ name: fileStamp(p.capturedAt) + '.jpg', blob: await exportBlob(p), time: p.capturedAt });
   download(await zipBlob(entries), 'eight-camera_' + fileStamp(Date.now()) + '.zip');
   } finally { setBusy(false); }
-});
-$('#btnSelFav').addEventListener('click', async () => {
-  const ps = await selectedPhotos();
-  const turnOn = ps.some(p => !p.favorite);
-  for (const p of ps) { p.favorite = turnOn; await dbPut('photos', p); }
-  renderRoll(currentRollId);
 });
 $('#btnRollShare').addEventListener('click', async () => {
   const ps = await photosOfRoll(currentRollId); if (!ps.length) return;
@@ -1620,7 +1578,6 @@ async function showPhoto() {
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
   { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日') : ''; } }
-  $('#btnFav').classList.toggle('on', !!p.favorite);
   renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
 function stepPhoto(d) {
@@ -1628,20 +1585,6 @@ function stepPhoto(d) {
   if (n < 0 || n >= photoCtx.list.length) return;
   photoCtx.idx = n; showPhoto();
 }
-$('#btnFav').addEventListener('click', async () => {
-  const p = photoCtx.list[photoCtx.idx]; if (!p) return;
-  /* a photo whose roll is gone (roll record deleted by expiry / roll
-     deletion) is detached. A detached FAVOURITE is permanent by design
-     and cannot be unmarked — that is the only case with nothing to
-     toggle. v0.1.18: the old guard returned silently for ANY missing
-     roll, which made this button completely dead (no visual change, no
-     save) for a detached non-favourite too; marking one is now allowed
-     (it simply becomes a detached favourite on the board). */
-  const roll = p.rollId ? await dbGet('rolls', p.rollId) : null;
-  if (!roll && p.favorite) return;
-  p.favorite = !p.favorite; await dbPut('photos', p);
-  $('#btnFav').classList.toggle('on', p.favorite);
-});
 $('#btnShare').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) shareOrDownload([p]); });
 $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) openDraw(p); });
 /* viewer chrome: a clean single tap (not a swipe or pinch) toggles the bars.
@@ -1747,33 +1690,6 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
     if (!ptrs.size && !paging && pv.scale === 1 && (pv.tx || pv.ty)) { setTrans('transform .3s cubic-bezier(.34,1.4,.44,1)'); pv.tx = 0; pv.ty = 0; applyPv(); setTimeout(() => setTrans(''), 320); }
   });
 })();
-
-/* ---------- favourites (star grid; same look/feel as the roll grid) ---------- */
-async function renderBoard() {
-  const token = ++renderSeq.board;
-  const board = $('#boardGrid'); board.innerHTML = '';
-  board.style.gridTemplateColumns = 'repeat(3,1fr)'; /* favourites grid unchanged in v0.1.17 */
-  const favs = (await dbAll('photos')).filter(p => p.favorite).sort((a, b) => b.capturedAt - a.capturedAt);
-  if (token !== renderSeq.board) return;
-  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の星マークでお気に入りに追加できます</span></p>'; return; }
-  let cellIdx = 0;
-  for (const p of favs) {
-    let cv = null;
-    try { cv = await displayCanvas(p); } catch (e) { console.error('renderBoard: photo failed', p.id, e); }
-    if (token !== renderSeq.board) return;
-    const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
-    cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
-    if (cv) {
-      const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
-      cell.appendChild(img);
-      cell.addEventListener('click', () => { lastCellRect = cell.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
-    } else {
-      cell.classList.add('cell-broken'); cell.textContent = '表示できません';
-    }
-    const h = document.createElement('span'); h.className = 'fav-mark'; h.innerHTML = STAR_SVG; cell.appendChild(h);
-    board.appendChild(cell);
-  }
-}
 
 /* ---------- drawing ---------- */
 const PEN_WIDTHS = [10, 20, 36]; // px at 1600px-wide canvas
@@ -2250,38 +2166,6 @@ document.querySelectorAll('#view-settings .srow').forEach(row => {
     }
   });
 });
-/* delete everything except favourites. Starred photos stay usable from
-   the favourites screen; their records are NOT rewritten (v0.1.13, see
-   the favourite-preservation note at cleanupExpired) — clearing the
-   rolls is what detaches them. All rolls are removed and a fresh
-   shooting roll is created. */
-async function deleteNonFavorites() {
-  const photos = await dbAll('photos');
-  for (const p of photos) {
-    if (!p.favorite) await dbDel('photos', p.id);
-  }
-  await dbClear('rolls'); procCache.clear();
-  currentRoll = await getOrCreateShootingRoll();
-}
-$('#btnDeleteNonFav').addEventListener('click', async () => {
-  const allRolls = await dbAll('rolls'); const allPhotos = await dbAll('photos');
-  const favN = allPhotos.filter(p => p.favorite).length;
-  const nonFavN = allPhotos.length - favN;
-  const detail = 'お気に入り以外の写真 ' + nonFavN + '枚とロール ' + allRolls.length + '本を削除します。' +
-    (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') + ' 元に戻せません。';
-  askConfirm('お気に入り以外のデータを削除しますか？', '削除', async () => {
-    const favIds = allPhotos.filter(p => p.favorite).map(p => p.id);
-    await deleteNonFavorites();
-    renderSettings(); updateCounters();
-    /* favourites were never rewritten, but verify each one still decodes;
-       a failure means that photo's data was already damaged before this
-       deletion — report it instead of letting it surface later as a
-       "表示できません" placeholder with no explanation */
-    let bad = 0;
-    for (const id of favIds) { if (!(await verifyFavoriteIntact(id))) bad++; }
-    if (bad) showAppMsg('お気に入り ' + bad + '枚の画像データを確認できませんでした', true);
-  }, detail);
-});
 $('#btnDayReset').addEventListener('click', async () => {
   const photos = await dbAll('photos');
   const tk = dayKey(Date.now());
@@ -2313,8 +2197,7 @@ $('#btnUpdate').addEventListener('click', async () => {
 });
 $('#btnWipe').addEventListener('click', async () => {
   const allRolls = await dbAll('rolls'); const allPhotos = await dbAll('photos');
-  const favN = allPhotos.filter(p => p.favorite).length;
-  const detail = 'ロール ' + allRolls.length + '本 ・ 写真 ' + allPhotos.length + '枚' + (favN ? '（お気に入り ' + favN + '枚を含む）' : '') + ' をすべて削除します。お気に入りも消え、元に戻せません。';
+  const detail = 'ロール ' + allRolls.length + '本 ・ 写真 ' + allPhotos.length + '枚 をすべて削除します。元に戻せません。';
   askConfirm('すべての写真とロールを削除しますか？', 'すべて削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
   currentRoll = await getOrCreateShootingRoll();
@@ -2463,10 +2346,9 @@ async function runSelfTest() {
       const b2 = await exportBlob(photos[0]);
       log('export:' + b1.size + '/' + b2.size + (b1.size === b2.size ? ':same' : ':diff'));
       photos[0].strokes = [{ color: '#e53935', w: 1, points: [{ x: 0.2, y: 0.2, w: 0.4 }, { x: 0.5, y: 0.5, w: 1 }, { x: 0.8, y: 0.3, w: 0.4 }] }];
-      photos[0].favorite = true;
       await dbPut('photos', photos[0]);
       const b3 = await exportBlob(photos[0]);
-      log('fav-saved export:' + b3.size);
+      log('strokes-saved export:' + b3.size);
       const zip = await zipBlob([{ name: 'a.jpg', blob: b1, time: Date.now() }]);
       log('zip:' + zip.size + ':' + (await zip.slice(0, 2).text()));
       log('today:' + await todayCount());

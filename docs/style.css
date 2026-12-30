@@ -117,7 +117,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .grid .cell-broken{display:flex;align-items:center;justify-content:center;color:var(--muted-warm);font-size:11px;background:#e3ded2}
 @keyframes cellIn{from{opacity:0;transform:scale(.965)}to{opacity:1;transform:scale(1)}}
 .grid .cell img{width:100%;height:100%;object-fit:cover;display:block}
-.grid .cell .fav-mark{position:absolute;right:8px;bottom:18px;color:#ffd60a;font-size:13px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6));pointer-events:none}
 .grid .cell .check{position:absolute;top:8px;right:8px;width:23px;height:23px;border-radius:50%;border:2px solid #fff;background:rgba(0,0,0,.25);display:none;align-items:center;justify-content:center;color:#fff;font-size:13px}
 .grid.selecting .cell .check{display:flex}
 .grid .cell.sel .check{background:#17171a;border-color:#17171a}
@@ -150,11 +149,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .photo-bar button{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;letter-spacing:.03em;padding:4px 10px;color:rgba(255,255,255,.94);transition:opacity .1s,transform .07s ease-out}
 .photo-bar button:active{opacity:.55;transform:scale(.94)}
 .photo-bar button svg{display:block}
-#btnFav.on{color:#ffcc00}
-#btnFav.on #favPath{fill:#ffcc00}
-#btnFav.on svg{animation:favPop .3s var(--ease)}
-@keyframes favPop{0%{transform:scale(1)}40%{transform:scale(1.28)}100%{transform:scale(1)}}
-#favPath{transition:fill .15s ease-out}
 
 /* ============ drawing ============ */
 #view-draw{position:relative}
@@ -376,9 +370,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .roll-card{position:relative;z-index:1;touch-action:pan-y;transition:transform .18s var(--ease)}
 .roll-card.swiping{transition:none;animation:none}
 
-/* --- favourites grid: empty note spans the grid --- */
-.fav-grid .fav-empty{grid-column:1/-1}
-
 /* --- camera screen: strongest zoom lock (v0.1.11 bug fix) ---
    The camera screen has no pinch feature at all, so every element in it
    gets touch-action:none (stronger than manipulation): no double-tap zoom,
@@ -507,8 +498,7 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
    processedCanvas/displayCanvas keep the full frame — so this is a
    display-side fix only. The img's background is the cell's own
    paper colour #f8f6f1, so the contain bands read as part of the
-   frame rather than a letterbox. Scoped to #view-roll: the
-   favourites board keeps its square cover cells.
+   frame rather than a letterbox. Scoped to #view-roll only.
    TECHNIQUE: the cell height comes from the pre-aspect-ratio
    padding trick (height:0 + padding-bottom:150% of the cell width,
    minus the 5px top padding), which is exact 2:3 at any width and
@@ -522,7 +512,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #view-roll .grid .cell{background:#f8f6f1;padding:5px 5px 16px;aspect-ratio:auto;height:0;padding-bottom:calc(150% - 5px);box-shadow:0 2px 6px rgba(0,0,0,.4)}
 #view-roll .grid .cell img{position:absolute;left:5px;top:5px;width:calc(100% - 10px);height:calc(100% - 21px);object-fit:contain;background:#f8f6f1}
 #view-roll .grid .cell-broken{display:flex;align-items:center;justify-content:center}
-#view-roll .grid .cell .fav-mark{right:6px;bottom:3px;color:var(--brass);font-size:13px;filter:none}
 .cell-idx{position:absolute;left:6px;bottom:2px;font-size:9.5px;color:#8a8676;font-family:ui-monospace,Menlo,monospace;pointer-events:none}
 #view-roll:has(.grid.selecting) .grid{background:#26262a}
 #view-roll:has(.grid.selecting) .roll-meta{background:#e9e4d6}
@@ -535,13 +524,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #view-photo.ui-hide .photo-meta{opacity:0}
 .photo-meta{transition:opacity .22s ease-out}
 .photo-bar{left:14px;right:14px;bottom:calc(var(--safe-b) + 16px);border-radius:20px;background:rgba(24,24,27,.82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.1);box-shadow:0 10px 28px rgba(0,0,0,.45);padding:11px 6px;justify-content:space-around}
-/* v0.1.18: the v0.1.17 brass #c9a227 read as "no reaction" on the dark
-   floating bar (user report: the favourite button does not respond).
-   The on state goes back to a clearly visible gold within the brass
-   family, so a tap's effect is unmissable at a glance. */
-#btnFav.on{color:#f2c14e}
-#btnFav.on #favPath{fill:#f2c14e}
-
 /* --- paint: floating panel, one flat row (sample v3 plan B) --- */
 #view-draw .draw-stage{margin-top:calc(var(--safe-t) + 56px)}
 .draw-tools{position:absolute;left:14px;right:14px;bottom:calc(var(--safe-b) + 14px);z-index:5;border-radius:22px;background:rgba(22,22,25,.82);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.13);box-shadow:0 10px 28px rgba(0,0,0,.45);padding:13px 18px;justify-content:space-between;gap:10px}
@@ -571,7 +553,6 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .srow{display:flex;align-items:center;gap:12px;padding:12px 13px;border-bottom:1px solid rgba(60,45,20,.08);font-size:14.5px;min-height:54px}
 .srow:last-child{border-bottom:none}
 .disc{width:30px;height:30px;border-radius:50%;background:#efede6;border:1px solid rgba(60,45,20,.1);display:flex;align-items:center;justify-content:center;color:var(--ink);flex:none}
-.disc-brass{color:var(--brass)}
 .srow-main{flex:1;min-width:0;display:block}
 .srow-tap{cursor:pointer;-webkit-tap-highlight-color:transparent}
 .srow-tap:active{background:rgba(60,45,20,.06)}
