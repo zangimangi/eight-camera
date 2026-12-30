@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.15';
+const APP_VERSION = '0.1.16';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -265,7 +265,16 @@ async function todayCount() {
 let navDir = 'fwd';
 let navLockUntil = 0;
 function showView(name) {
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active', 'anim-fwd', 'anim-back', 'anim-scale', 'anim-fade'));
+  document.querySelectorAll('.view').forEach(v => {
+    v.classList.remove('active', 'anim-fwd', 'anim-back', 'anim-scale', 'anim-fade', 'nav-drag');
+    /* v0.1.16 defence in depth: a view must never come up (or go away)
+       carrying a leftover inline transform/transition from any gesture
+       machinery — that residue is what "the slide animation is broken"
+       looked like on device. Screen swipe nav no longer sets either, so
+       this is a guarantee, not a cleanup path. */
+    v.style.transform = '';
+    v.style.transition = '';
+  });
   const el = $('#view-' + name);
   el.classList.add('active', navDir === 'back' ? 'anim-back' : name === 'camera' ? 'anim-fade' : 'anim-fwd');
   navLockUntil = Date.now() + 360; /* swallow repeat swipes while the transition runs */
@@ -273,7 +282,8 @@ function showView(name) {
 function go(name) { navDir = 'fwd'; viewStack.push(name); showView(name); }
 function back() {
   navDir = 'back';
-  viewStack.pop();
+  if (viewStack.length <= 1) viewStack = ['camera']; /* never pop the root away */
+  else viewStack.pop();
   const top = viewStack[viewStack.length - 1] || 'camera';
   showView(top);
   if (top === 'camera') updateCounters();
@@ -298,77 +308,66 @@ document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click'
 function anyOverlayOpen() {
   return !$('#confirmDlg').classList.contains('hidden');
 }
-/* a completed swipe must not also produce a click on whatever it started on */
-let clickSuppressUntil = 0;
+/* a completed swipe must not also produce a click on whatever it ended
+   on. v0.1.16: the suppression is matched by POSITION, not just time —
+   the gesture's own synthetic click fires at the release point, so only
+   a click within 24px of that point (and 350ms) is eaten. The old
+   blanket 400ms window also ate a deliberate back-button tap made right
+   after a swipe, which read on device as "the back button does not
+   respond". */
+let lastSwipeNav = null;
 document.addEventListener('click', e => {
-  if (Date.now() < clickSuppressUntil) { e.stopPropagation(); e.preventDefault(); }
+  if (lastSwipeNav && Date.now() - lastSwipeNav.t < 350 &&
+      Math.hypot(e.clientX - lastSwipeNav.x, e.clientY - lastSwipeNav.y) < 24) {
+    lastSwipeNav = null;
+    e.stopPropagation(); e.preventDefault();
+  }
 }, true);
 function addSwipeNav(el, opts) {
-  /* v0.1.14: the swipe is interactive — once a horizontal drag is
-     recognised, the current view follows the finger (directions without
-     a handler get rubber-band resistance). On release the navigation
-     completes if the drag passed the old 70px threshold OR it was a
-     flick (velocity > 0.5px/ms with at least 30px of travel); completion
-     animates the view the rest of the way off from its dragged position
-     (velocity inherited) and only then switches views. Otherwise the
-     view springs back and nothing navigates. The incoming view itself
-     is not dragged in (it still enters with the showView direction
-     animation) — the outgoing view's follow + continuation is the part
-     the finger feels. */
-  let sx = 0, sy = 0, tracking = false, dragging = false, pid = null, samples = [];
-  function clearDrag() { el.style.transition = ''; el.style.transform = ''; el.classList.remove('nav-drag'); }
+  /* v0.1.16: back to the v0.1.11 threshold semantics — the handler fires
+     IMMEDIATELY on pointerup, and the view element is never transformed.
+     The v0.1.14 finger-follow version broke navigation on the real
+     device ("slide animation broken / cannot go back"), and both failure
+     modes were reproduced in Chromium before this revert:
+       (1) a second finger landing mid-drag set tracking=false, after
+           which the first pointer's pointerup took an early return and
+           never cleared the drag transform — the view stayed shifted
+           (translateX(60px) still present 600ms later);
+       (2) completion was deferred to a setTimeout (up to ~280ms) that
+           the nav lock did NOT cover (the lock is only set inside
+           showView, which ran after the timeout), so a second gesture
+           landing inside the completion window fired the handler a
+           second time — one intended back-swipe on the roll screen
+           popped the stack twice (['camera','album','roll'] ->
+           ['camera']), skipping a screen and desyncing back().
+     With no inline transform, no completion timer and no deferred
+     handler there is nothing left to stick, race or double-fire; the
+     incoming view keeps the showView direction animation. The viewer's
+     finger-follow paging (peek) is a separate mechanism on #photoStage
+     and is unchanged. */
+  let sx = 0, sy = 0, tracking = false, pid = null;
   el.addEventListener('pointerdown', e => {
-    if (pid !== null) { tracking = false; return; } /* second finger: pinch, not a swipe */
+    if (pid !== null) return; /* a pointer is already tracked: extra fingers change nothing */
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (Date.now() < navLockUntil || anyOverlayOpen()) return;
     const t = e.target;
     if (opts.exclude && t.closest && t.closest(opts.exclude)) return;
-    sx = e.clientX; sy = e.clientY; pid = e.pointerId;
-    if (opts.edgeOnly && !(sx <= 28 || (t.closest && t.closest('.bar')))) { pid = null; tracking = false; return; }
-    tracking = true; dragging = false; samples = [{ t: performance.now(), x: e.clientX }];
-  });
-  el.addEventListener('pointermove', e => {
-    if (!tracking || e.pointerId !== pid) return;
-    const dx = e.clientX - sx, dy = e.clientY - sy;
-    if (!dragging) {
-      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
-      dragging = true; el.classList.add('nav-drag');
-    }
-    samples.push({ t: performance.now(), x: e.clientX });
-    const allowed = (dx < 0 && opts.onLeft) || (dx > 0 && opts.onRight);
-    el.style.transform = 'translateX(' + (allowed ? dx : dx * 0.25) + 'px)';
+    sx = e.clientX; sy = e.clientY;
+    if (opts.edgeOnly && !(sx <= 28 || (t.closest && t.closest('.bar')))) return;
+    pid = e.pointerId; tracking = true;
   });
   el.addEventListener('pointerup', e => {
-    if (!tracking || e.pointerId !== pid) { if (e.pointerId === pid) pid = null; return; }
+    if (!tracking || e.pointerId !== pid) return;
     tracking = false; pid = null;
     const dx = e.clientX - sx, dy = e.clientY - sy;
-    if (!dragging) return;
-    dragging = false;
-    if (Date.now() < navLockUntil) { clearDrag(); return; }
-    const now = performance.now();
-    const recent = samples.filter(s => now - s.t <= 120);
-    let vx = 0;
-    if (recent.length >= 2) { const a = recent[0], b = recent[recent.length - 1]; if (b.t > a.t) vx = (b.x - a.x) / (b.t - a.t); }
+    if (Date.now() < navLockUntil || anyOverlayOpen()) return;
     const handler = dx < 0 ? opts.onLeft : opts.onRight;
-    const complete = handler && Math.abs(dx) >= Math.abs(dy) * 1.6 &&
-      (Math.abs(dx) >= 70 || (Math.abs(vx) > 0.5 && Math.abs(dx) >= 30 && Math.sign(vx) === Math.sign(dx)));
-    if (complete) {
-      clickSuppressUntil = Date.now() + 400;
-      const W = el.clientWidth || window.innerWidth;
-      const target = (dx < 0 ? -1 : 1) * W;
-      const remaining = Math.abs(target - dx);
-      const dur = REDUCED ? 0 : Math.max(80, Math.min(260, remaining / Math.max(Math.abs(vx), 0.9)));
-      el.style.transition = 'transform ' + dur + 'ms cubic-bezier(.22,.61,.21,1)';
-      el.style.transform = 'translateX(' + target + 'px)';
-      setTimeout(() => { clearDrag(); handler(); }, dur + 20);
-    } else {
-      el.style.transition = REDUCED ? '' : 'transform .3s cubic-bezier(.34,1.35,.44,1)';
-      el.style.transform = 'translateX(0px)';
-      if (Math.abs(dx) > 8) clickSuppressUntil = Date.now() + 300;
-      setTimeout(clearDrag, REDUCED ? 0 : 320);
+    if (handler && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+      lastSwipeNav = { t: Date.now(), x: e.clientX, y: e.clientY };
+      handler();
     }
   });
-  const cancel = e => { if (e.pointerId === pid) { pid = null; if (dragging) { el.style.transition = 'transform .3s cubic-bezier(.34,1.35,.44,1)'; el.style.transform = 'translateX(0px)'; setTimeout(clearDrag, 320); } tracking = false; dragging = false; } };
+  const cancel = e => { if (e.pointerId === pid) { pid = null; tracking = false; } };
   el.addEventListener('pointercancel', cancel);
 }
 /* camera: swipe left on the finder goes to the album (controls excluded) */
