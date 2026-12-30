@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.11';
+const APP_VERSION = '0.1.12';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -166,6 +166,7 @@ async function exportCanvas(photo) {
   const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
   if (photo.drawingBlob) {
     const d = await createImageBitmap(photo.drawingBlob);
+    ctx.imageSmoothingEnabled = false; // 1:1 copy: no interpolation fringe
     ctx.drawImage(d, 0, 0, out.width, out.height); d.close();
   }
   return out;
@@ -684,7 +685,7 @@ function confirmDeleteRoll(roll, after) {
     const photos = await photosOfRoll(roll.id);
     const favN = photos.filter(p => p.favorite).length;
     const detail = photos.length + '枚の写真を削除します。' +
-      (favN ? 'お気に入り（⭐️）の ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入り（⭐️）にした写真は残ります。') +
+      (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') +
       ' 元に戻せません。';
     askConfirm(fmtDateTime(roll.developAt) + ' のロールを削除しますか？', '削除', async () => {
       await deleteRollKeepFavorites(roll);
@@ -738,10 +739,21 @@ function attachCardSwipe(wrap, card, roll) {
     confirmDeleteRoll(roll, () => renderAlbum());
   });
 }
+/* Render guards (v0.1.12): album / favourites / roll grid are re-rendered
+   from many paths (go, back, swipe nav, delete flows), and each render is
+   async. Two failure modes made the screens come up blank intermittently:
+   (1) one bad photo (e.g. an undecodable blob) let processedCanvas throw
+       and aborted the whole render after the container was cleared;
+   (2) overlapping renders interleaved clear/append and wiped each other.
+   So every render takes a token (a stale render stops appending) and every
+   item is isolated in try/catch with a placeholder fallback. */
+const renderSeq = { album: 0, board: 0, roll: 0 };
 async function renderAlbum() {
+  const token = ++renderSeq.album;
   const list = $('#rollList'); list.innerHTML = '';
   const rolls = (await dbAll('rolls')).filter(r => r.state === 'ready' || r.state === 'developed')
     .sort((a, b) => (b.developAt || 0) - (a.developAt || 0));
+  if (token !== renderSeq.album) return;
   if (!rolls.length) { list.innerHTML = '<p class="empty-note">まだ現像したロールがありません<span class="empty-sub">8枚撮り切ると、ここに現像されます</span></p>'; return; }
   let cardIdx = 0;
   for (const r of rolls) {
@@ -758,8 +770,12 @@ async function renderAlbum() {
         card.classList.add('opening'); setTimeout(openRoll, 440); /* unseal演出; a second tap skips it */
       });
     } else {
-      const photos = await photosOfRoll(r.id);
-      const cover = photos[0] ? await processedCanvas(photos[0]) : null;
+      let photos = [], cover = null;
+      try {
+        photos = await photosOfRoll(r.id);
+        cover = photos[0] ? await processedCanvas(photos[0]) : null;
+      } catch (e) { console.error('renderAlbum: cover failed for roll', r.id, e); }
+      if (token !== renderSeq.album) return;
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
       card.innerHTML = imgHtml + '<div class="rc-main"><div class="rc-date">' + fmtDateTime(r.developAt) + '</div><div class="rc-sub">' + photos.length + '枚 ・ あと' + daysLeft(r) + '日</div></div>';
       card.addEventListener('click', () => { currentRollId = r.id; go('roll'); renderRoll(r.id); });
@@ -780,6 +796,7 @@ $('#btnSelectMode').addEventListener('click', () => {
   renderGridSelection();
 });
 async function renderRoll(rollId) {
+  const token = ++renderSeq.roll;
   const roll = await dbGet('rolls', rollId); if (!roll) { back(); return; }
   $('#rollTitle').textContent = fmtDateTime(roll.developAt);
   $('#rollMeta').textContent = fmtDate(roll.developAt) + ' 撮影 ・ あと' + daysLeft(roll) + '日';
@@ -793,9 +810,13 @@ async function renderRoll(rollId) {
   for (const p of photos) {
     const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
     cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
-    const cv = await processedCanvas(p);
-    const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
-    cell.appendChild(img);
+    let cv = null;
+    try { cv = await processedCanvas(p); } catch (e) { console.error('renderRoll: photo failed', p.id, e); }
+    if (token !== renderSeq.roll) return;
+    if (cv) {
+      const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
+      cell.appendChild(img);
+    } else { cell.classList.add('cell-broken'); cell.textContent = '表示できません'; }
     if (p.favorite) { const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h); }
     const chk = document.createElement('span'); chk.className = 'check'; chk.textContent = '✓'; cell.appendChild(chk);
     cell.addEventListener('click', () => {
@@ -860,9 +881,10 @@ $('#btnRollZip').addEventListener('click', async () => {
 })();
 
 /* ---------- photo viewer ---------- */
-const stage = $('#photoStage'), photoImg = $('#photoImg');
+const stage = $('#photoStage'), photoImg = $('#photoImg'), photoDraw = $('#photoDraw');
 let pv = { scale: 1, tx: 0, ty: 0 };
-function applyPv() { photoImg.style.transform = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; }
+let drawObjUrl = null;
+function applyPv() { const t = 'translate(-50%,-50%) translate(' + pv.tx + 'px,' + pv.ty + 'px) scale(' + pv.scale + ')'; photoImg.style.transform = t; photoDraw.style.transform = t; }
 async function openPhoto(list, idx, rollId) {
   photoCtx = { list, idx, rollId };
   pendingZoom = !!lastCellRect;
@@ -871,13 +893,19 @@ async function openPhoto(list, idx, rollId) {
 }
 async function showPhoto() {
   const p = photoCtx.list[photoCtx.idx]; if (!p) return;
-  const cv = await processedCanvas(p);
-  const out = document.createElement('canvas'); out.width = cv.width; out.height = cv.height;
-  const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
-  if (p.drawingBlob) { const d = await createImageBitmap(p.drawingBlob); ctx.drawImage(d, 0, 0, out.width, out.height); d.close(); }
-  photoImg.src = out.toDataURL('image/jpeg', 0.92);
-  photoImg.classList.remove('swap'); void photoImg.offsetWidth; photoImg.classList.add('swap');
-  if (pendingZoom) { pendingZoom = false; photoImg.classList.remove('zoom-in'); void photoImg.offsetWidth; photoImg.classList.add('zoom-in'); }
+  let cv;
+  try { cv = await processedCanvas(p); }
+  catch (e) { console.error('showPhoto: photo could not be rendered', e); back(); return; }
+  /* the drawing layer stays a lossless PNG overlay (see #photoDraw in the
+     stylesheet): baking it into this JPEG smeared the line colours */
+  photoImg.src = cv.toDataURL('image/jpeg', 0.92);
+  if (drawObjUrl) { URL.revokeObjectURL(drawObjUrl); drawObjUrl = null; }
+  if (p.drawingBlob) {
+    drawObjUrl = URL.createObjectURL(p.drawingBlob);
+    photoDraw.src = drawObjUrl; photoDraw.style.display = '';
+  } else { photoDraw.removeAttribute('src'); photoDraw.style.display = 'none'; }
+  for (const el of [photoImg, photoDraw]) { el.classList.remove('swap'); void el.offsetWidth; el.classList.add('swap'); }
+  if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
   $('#btnFav').classList.toggle('on', !!p.favorite);
@@ -945,7 +973,7 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
     if (ptrs.size) return;
     /* no double-tap zoom (v0.1.9): a second quick tap does nothing here;
        zoom is pinch only, handled in pointermove above */
-    if (pv.scale === 1 && (pv.tx || pv.ty)) { pv.tx = 0; pv.ty = 0; photoImg.classList.add('snap'); applyPv(); setTimeout(() => photoImg.classList.remove('snap'), 240); }
+    if (pv.scale === 1 && (pv.tx || pv.ty)) { pv.tx = 0; pv.ty = 0; photoImg.classList.add('snap'); photoDraw.classList.add('snap'); applyPv(); setTimeout(() => { photoImg.classList.remove('snap'); photoDraw.classList.remove('snap'); }, 240); }
     if (!moved) return;
     const dx = e.clientX - downX, dy = e.clientY - downY;
     if (pv.scale === 1) {
@@ -958,19 +986,27 @@ $('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx
 
 /* ---------- favourites (star grid; same look/feel as the roll grid) ---------- */
 async function renderBoard() {
+  const token = ++renderSeq.board;
   const board = $('#boardGrid'); board.innerHTML = '';
   board.style.gridTemplateColumns = 'repeat(' + gridCols + ',1fr)';
   const favs = (await dbAll('photos')).filter(p => p.favorite).sort((a, b) => b.capturedAt - a.capturedAt);
-  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の ⭐️ でお気に入りに追加できます</span></p>'; return; }
+  if (token !== renderSeq.board) return;
+  if (!favs.length) { board.innerHTML = '<p class="empty-note fav-empty">お気に入りはまだありません<span class="empty-sub">写真の ★ でお気に入りに追加できます</span></p>'; return; }
   let cellIdx = 0;
   for (const p of favs) {
-    const cv = await processedCanvas(p);
+    let cv = null;
+    try { cv = await processedCanvas(p); } catch (e) { console.error('renderBoard: photo failed', p.id, e); }
+    if (token !== renderSeq.board) return;
     const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
     cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
-    const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
-    cell.appendChild(img);
+    if (cv) {
+      const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
+      cell.appendChild(img);
+      cell.addEventListener('click', () => { lastCellRect = cell.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
+    } else {
+      cell.classList.add('cell-broken'); cell.textContent = '表示できません';
+    }
     const h = document.createElement('span'); h.className = 'fav-mark'; h.textContent = '★'; cell.appendChild(h);
-    cell.addEventListener('click', () => { lastCellRect = cell.getBoundingClientRect(); openPhoto(favs, favs.indexOf(p), null); });
     board.appendChild(cell);
   }
 }
@@ -1009,21 +1045,33 @@ async function openDraw(photo) {
   updateUndoRedo();
   go('draw');
 }
-function strokePath(ctx, s) {
+/* One segment of a stroke. `final` is true only when the stroke is complete:
+   the exit taper needs the final point count, so during live drawing it is
+   NOT applied (taperOut = 1). Until v0.1.11 the live preview rendered only
+   the last 3 points as a mini-stroke, so the taper was computed against
+   n = 3 and nearly every segment came out thin; the commit-time full
+   redraw then re-applied the taper against the real n and the line
+   visibly fattened on pointer-up (measured 27px -> 32px). Now the live
+   preview and the final redraw use the same per-segment widths, and the
+   final redraw can only make the last few segments thinner (exit taper),
+   never thicker. */
+function strokeSegment(ctx, s, i, final) {
+  const n = s.points.length;
+  const a = s.points[i - 1], b = s.points[i];
+  const taperIn = Math.min(1, i / 6);
+  const taperOut = final ? Math.min(1, (n - i) / 6) : 1;
+  const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
+  ctx.lineWidth = Math.max(0.6, PEN_WIDTHS[s.w] * b.w * taper);
+  ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
+  ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
+}
+function strokePath(ctx, s, final = true) {
   const n = s.points.length; if (n < 2) return;
-  const base = PEN_WIDTHS[s.w];
   ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  /* no bleed (v0.1.11): a single fully opaque, crisp pass only — no halo,
+  /* no bleed: a single fully opaque, crisp pass only — no halo, no shadow,
      no blurred underlay. Taper (entry/exit) and speed/pressure width stay. */
-  ctx.globalAlpha = 1;
-  for (let i = 1; i < n; i++) {
-    const a = s.points[i - 1], b = s.points[i];
-    const taperIn = Math.min(1, i / 6), taperOut = Math.min(1, (n - i) / 6);
-    const taper = Math.min(taperIn, taperOut) * 0.75 + 0.25;
-    ctx.lineWidth = Math.max(0.6, base * b.w * taper);
-    ctx.beginPath(); ctx.moveTo(a.x * drawCv.width, a.y * drawCv.height);
-    ctx.lineTo(b.x * drawCv.width, b.y * drawCv.height); ctx.stroke();
-  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+  for (let i = 1; i < n; i++) strokeSegment(ctx, s, i, final);
 }
 function redrawStrokes() {
   drawCtx.clearRect(0, 0, drawCv.width, drawCv.height);
@@ -1105,8 +1153,10 @@ function clampDrawPan() {
     const prevW = curStroke.points[curStroke.points.length - 1].w;
     const w = prevW + (f - prevW) * 0.45;
     curStroke.points.push({ x: p.x, y: p.y, w });
-    // draw only the new segment for low latency
-    strokePath(drawCtx, { color: curStroke.color, w: curStroke.w, points: curStroke.points.slice(Math.max(0, curStroke.points.length - 3)) });
+    // draw only the newest segment, with its absolute index so the width
+    // matches the final redraw exactly (no fattening on pointer-up)
+    drawCtx.strokeStyle = curStroke.color; drawCtx.lineCap = 'round'; drawCtx.lineJoin = 'round'; drawCtx.globalAlpha = 1; drawCtx.shadowBlur = 0;
+    strokeSegment(drawCtx, curStroke, curStroke.points.length - 1, false);
     last = p; lastT = now;
   });
   const endPointer = e => {
@@ -1150,14 +1200,36 @@ $('#btnDrawDone').addEventListener('click', async () => {
 let deferredInstall = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
 $('#btnSettings').addEventListener('click', () => { go('settings'); renderSettings(); });
+/* The settings figure is the app's own IndexedDB total (photo blobs +
+   drawing blobs), summed directly. navigator.storage.estimate() was used
+   before, but it did not move after "delete non-favourites" even though the
+   records were really gone: estimate() is the browser's whole-origin usage
+   accounting and does not track deletions immediately. The IDB sum is exact
+   and reflects a deletion as soon as it completes. */
+async function idbUsage() {
+  const photos = await dbAll('photos');
+  let bytes = 0;
+  for (const p of photos) {
+    if (p.blob) bytes += p.blob.size || 0;
+    if (p.drawingBlob) bytes += p.drawingBlob.size || 0;
+  }
+  return { bytes, count: photos.length };
+}
+function fmtBytes(n) {
+  if (n >= 1024 * 1024) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
 async function updateStorageInfo() {
   const el = $('#storageInfo'); if (!el) return;
   try {
+    const u = await idbUsage();
+    el.textContent = '使用量 約' + fmtBytes(u.bytes) + '（写真 ' + u.count + '枚）';
+    return;
+  } catch (e) {}
+  try {
     if (navigator.storage && navigator.storage.estimate) {
       const est = await navigator.storage.estimate();
-      const used = est.usage || 0;
-      const mb = used >= 1024 * 1024 ? (used / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(used / 1024)) + ' KB';
-      el.textContent = '使用量 約' + mb;
+      el.textContent = '使用量 約' + fmtBytes(est.usage || 0);
       return;
     }
   } catch (e) {}
@@ -1195,7 +1267,7 @@ $('#btnDeleteNonFav').addEventListener('click', async () => {
   const allRolls = await dbAll('rolls'); const allPhotos = await dbAll('photos');
   const favN = allPhotos.filter(p => p.favorite).length;
   const nonFavN = allPhotos.length - favN;
-  const detail = 'お気に入り（⭐️）以外の写真 ' + nonFavN + '枚とロール ' + allRolls.length + '本を削除します。' +
+  const detail = 'お気に入り以外の写真 ' + nonFavN + '枚とロール ' + allRolls.length + '本を削除します。' +
     (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') + ' 元に戻せません。';
   askConfirm('お気に入り以外のデータを削除しますか？', '削除', async () => {
     await deleteNonFavorites();
