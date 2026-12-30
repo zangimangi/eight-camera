@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.18';
+const APP_VERSION = '0.1.26';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -173,14 +173,67 @@ async function processedCanvas(photo) {
   procCache.set(photo.id, cv);
   return cv;
 }
+/* Decode a photo's drawing layer into a drawable image, or null.
+   A stored blob that does not decode is regenerated from the photo's
+   strokes and the healed blob persisted — the same policy as the
+   viewer (v0.1.19). Shared by exports and thumbnail compositing. */
+async function drawingDrawable(photo) {
+  if (!photo.drawingBlob) return null;
+  try { return await createImageBitmap(photo.drawingBlob); } catch (e) { /* fall through to regeneration */ }
+  const healed = await regenDrawingBlob(photo);
+  if (healed) {
+    try { const d = await createImageBitmap(healed); persistHealedDrawing(photo, healed); return d; } catch (e) { /* give up on the layer */ }
+  }
+  return null;
+}
+/* The canvas thumbnails/lists should show: the processed photo WITH
+   its drawing composited — the same image exportCanvas produces
+   (v0.1.23; before this, album covers, the roll grid and the board
+   rendered processedCanvas only, so paintings never appeared in
+   lists). Photos without a drawing return the shared processedCanvas
+   untouched (no extra work, cache intact); photos with one get a
+   composited copy, memoised per photo and invalidated whenever the
+   drawing blob or stroke count changes. A drawing that cannot be
+   decoded resolves through drawingDrawable (regeneration/heal), so a
+   thumbnail can never turn into a broken image either. */
+const compCache = new Map();
+async function displayCanvas(photo) {
+  const base = await processedCanvas(photo);
+  if (!photo.drawingBlob) return base;
+  const stamp = (photo.drawingBlob.size || 0) + ':' + ((photo.strokes || []).length) + ':' + (photo.blob ? photo.blob.size : 0);
+  const hit = compCache.get(photo.id);
+  if (hit && hit.stamp === stamp) return hit.cv;
+  const out = document.createElement('canvas'); out.width = base.width; out.height = base.height;
+  const ctx = out.getContext('2d'); ctx.drawImage(base, 0, 0);
+  const d = await drawingDrawable(photo);
+  if (d) {
+    ctx.imageSmoothingEnabled = false; // 1:1 copy, same as export
+    ctx.drawImage(d, 0, 0, out.width, out.height); if (d.close) d.close();
+  }
+  if (compCache.size > 64) compCache.clear();
+  compCache.set(photo.id, { stamp, cv: out });
+  return out;
+}
 async function exportCanvas(photo) {
   const cv = await processedCanvas(photo);
   const out = document.createElement('canvas'); out.width = cv.width; out.height = cv.height;
   const ctx = out.getContext('2d'); ctx.drawImage(cv, 0, 0);
   if (photo.drawingBlob) {
-    const d = await createImageBitmap(photo.drawingBlob);
-    ctx.imageSmoothingEnabled = false; // 1:1 copy: no interpolation fringe
-    ctx.drawImage(d, 0, 0, out.width, out.height); d.close();
+    /* v0.1.22: this used to await createImageBitmap(drawingBlob)
+       directly, so one undecodable drawing layer threw and aborted
+       the WHOLE (batch) save with an unhandled rejection — the share
+       silently produced nothing. Now the layer is resolved through
+       drawingDrawable (regeneration included) and, worst case, the
+       photo is exported without its drawing instead of failing the
+       entire save. Nothing in the save path writes or deletes photo
+       records; the only write is the healed-blob persistence inside
+       drawingDrawable, which replaces a broken blob with a decodable
+       one generated from the photo's own strokes. */
+    const d = await drawingDrawable(photo);
+    if (d) {
+      ctx.imageSmoothingEnabled = false; // 1:1 copy: no interpolation fringe
+      ctx.drawImage(d, 0, 0, out.width, out.height); if (d.close) d.close();
+    }
   }
   return out;
 }
@@ -683,7 +736,19 @@ async function capture() {
     if (useFlash) { torchOn = await setTorch(true); if (torchOn) await new Promise(r => setTimeout(r, 380)); }
     const drawOnce = () => {
       const vw = video.videoWidth, vh = video.videoHeight;
-      const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
+      /* v0.1.21: the photo takes the aspect ratio of the finder at the
+         moment of the shot (was: fixed 3:2, so a portrait-held phone
+         still produced landscape photos). #finder IS the video
+         element, shown object-fit:cover over its box; centre-cropping
+         the frame to that box's aspect saves exactly the field of
+         view the finder displayed — portrait when held portrait,
+         landscape when the phone is rotated. The ratio is decided
+         per shot and frozen into the saved blob's dimensions, so it
+         never changes afterwards. Falls back to 3:2 only if the
+         finder has no size (cannot happen while a frame is live). */
+      const fr = video.getBoundingClientRect();
+      const targetAR = (fr.width > 0 && fr.height > 0) ? fr.width / fr.height : 3 / 2;
+      let sw = vw, sh = vw / targetAR;
       if (sh > vh) { sh = vh; sw = vh * targetAR; }
       const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
       const scale = Math.min(1, 1600 / Math.max(sw, sh));
@@ -1015,7 +1080,7 @@ async function renderAlbum() {
       let photos = [], cover = null;
       try {
         photos = await photosOfRoll(r.id);
-        cover = photos[0] ? await processedCanvas(photos[0]) : null;
+        cover = photos[0] ? await displayCanvas(photos[0]) : null;
       } catch (e) { console.error('renderAlbum: cover failed for roll', r.id, e); }
       if (token !== renderSeq.album) return;
       const imgHtml = cover ? '<img src="' + cover.toDataURL('image/jpeg', 0.7) + '" alt="">' : '<div class="sealed">8</div>';
@@ -1059,7 +1124,7 @@ async function renderRoll(rollId) {
     const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
     cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
     let cv = null;
-    try { cv = await processedCanvas(p); } catch (e) { console.error('renderRoll: photo failed', p.id, e); }
+    try { cv = await displayCanvas(p); } catch (e) { console.error('renderRoll: photo failed', p.id, e); }
     if (token !== renderSeq.roll) return;
     if (cv) {
       const img = document.createElement('img'); img.src = cv.toDataURL('image/jpeg', 0.72); img.alt = '';
@@ -1141,9 +1206,110 @@ let drawObjUrl = null;
    (processed + drawing overlay) as soon as a photo is shown, so the peek
    is ready before the user starts to drag. */
 const peekSlots = {
-  prev: { img: $('#photoImgPrev'), draw: $('#photoDrawPrev'), url: null },
-  next: { img: $('#photoImgNext'), draw: $('#photoDrawNext'), url: null }
+  prev: { img: $('#photoImgPrev'), draw: $('#photoDrawPrev'), drawUrl: null },
+  next: { img: $('#photoImgNext'), draw: $('#photoDrawNext'), drawUrl: null }
 };
+/* ---------- drawing-layer loading (v0.1.19) ----------
+   The v0.1.18 viewer set #photoDraw.src from the stored drawingBlob and
+   displayed it unconditionally. On the user's iPhone a painted photo
+   showed Safari's broken-image placeholder at the centre of the photo
+   and no drawing: the blob URL failed to decode in the <img>, and with
+   no load/error handling the failed layer just stayed on screen (an
+   <img> that fails keeps display:'' with naturalWidth 0 — reproduced
+   in Chromium with a damaged blob). The same flaw sat in the peek
+   slots, and renderPeek revoked the old blob URL while the slot's draw
+   <img> still pointed at it, which can break a load still in flight.
+   Rules from v0.1.19:
+   - a drawing layer is only displayed after an off-screen Image proves
+     the URL decodes (probe), and an 'error' listener hides any of the
+     six viewer images instantly if a load still fails;
+   - if the blob URL does not decode, retry via a data URL (no revoke
+     semantics at all); if the stored blob itself is undecodable,
+     regenerate the layer from the photo's strokes (the source of
+     truth) and persist the healed blob;
+   - an object URL is revoked only AFTER the <img> using it has been
+     detached, and each slot tracks its draw URL separately. */
+function probeImgUrl(url, timeoutMs = 4000) {
+  return new Promise(resolve => {
+    if (!url) { resolve(false); return; }
+    const im = new Image();
+    let done = false;
+    const fin = ok => { if (!done) { done = true; resolve(!!ok && im.naturalWidth > 0); } };
+    const t = setTimeout(() => fin(false), timeoutMs);
+    im.onload = () => { clearTimeout(t); fin(true); };
+    im.onerror = () => { clearTimeout(t); fin(false); };
+    im.src = url;
+  });
+}
+async function probeBlob(blob) {
+  if (!blob || !blob.size) return false;
+  const u = URL.createObjectURL(blob);
+  const ok = await probeImgUrl(u);
+  URL.revokeObjectURL(u);
+  return ok;
+}
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+/* regenerate a drawing layer PNG from a photo's strokes. Uses the draw
+   canvas as a scratch surface (the draw screen re-initialises it on
+   entry, and the live stroke state is saved/restored around the call). */
+async function regenDrawingBlob(photo) {
+  if (!photo.strokes || !photo.strokes.length) return null;
+  try {
+    const cv = await processedCanvas(photo);
+    const saved = strokes;
+    drawCv.width = cv.width; drawCv.height = cv.height;
+    strokes = JSON.parse(JSON.stringify(photo.strokes));
+    try { redrawStrokes(); return await canvasBlobSafe(drawCv); }
+    finally { strokes = saved; }
+  } catch (e) { return null; }
+}
+async function persistHealedDrawing(photo, blob) {
+  try {
+    photo.drawingBlob = blob;
+    const rec = (await dbGet('photos', photo.id)) || photo;
+    rec.drawingBlob = blob;
+    await dbPut('photos', rec);
+    const inList = photoCtx.list.find(p => p.id === photo.id);
+    if (inList) inList.drawingBlob = blob;
+  } catch (e) { /* best effort: display already healed for this view */ }
+}
+/* Resolve a displayable src for a photo's drawing layer, or null when
+   nothing decodable exists (the layer then stays hidden — never a
+   broken placeholder). Returns {src, obj} where obj marks an object
+   URL the caller owns and must revoke after detaching. */
+async function resolveDrawSrc(photo) {
+  if (!photo.drawingBlob) return null;
+  const url = URL.createObjectURL(photo.drawingBlob);
+  if (await probeImgUrl(url)) return { src: url, obj: true };
+  URL.revokeObjectURL(url);
+  try {
+    const du = await blobToDataUrl(photo.drawingBlob);
+    if (du && await probeImgUrl(du)) return { src: du, obj: false };
+  } catch (e) { /* fall through to regeneration */ }
+  const healed = await regenDrawingBlob(photo);
+  if (healed) {
+    const hu = URL.createObjectURL(healed);
+    if (await probeImgUrl(hu)) { persistHealedDrawing(photo, healed); return { src: hu, obj: true }; }
+    URL.revokeObjectURL(hu);
+    try {
+      const du2 = await blobToDataUrl(healed);
+      if (du2 && await probeImgUrl(du2)) { persistHealedDrawing(photo, healed); return { src: du2, obj: false }; }
+    } catch (e) { /* nothing decodable: stay hidden */ }
+  }
+  return null;
+}
+/* last-resort net: if any viewer image still fails to load, hide it
+   instead of leaving the browser's broken-image placeholder on screen */
+for (const el of [photoImg, photoDraw, peekSlots.prev.img, peekSlots.prev.draw, peekSlots.next.img, peekSlots.next.draw]) {
+  el.addEventListener('error', () => { el.style.display = 'none'; });
+}
 function peekOffset() { return stage.clientWidth + 20; }
 function applyPeek() {
   for (const dir of [-1, 1]) {
@@ -1156,16 +1322,28 @@ function applyPv() { const t = 'translate(-50%,-50%) translate(' + pv.tx + 'px,'
 async function renderPeek(dir) {
   const s = dir < 0 ? peekSlots.prev : peekSlots.next;
   const p = photoCtx.list[photoCtx.idx + dir];
-  if (!p) { s.img.removeAttribute('src'); s.img.style.display = 'none'; s.draw.style.display = 'none'; return; }
+  /* detach BEFORE revoke: revoking a URL an <img> still points at can
+     break that image (v0.1.19; the old order did exactly this) */
+  const clearDraw = () => {
+    s.draw.style.display = 'none'; s.draw.removeAttribute('src');
+    if (s.drawUrl) { URL.revokeObjectURL(s.drawUrl); s.drawUrl = null; }
+  };
+  if (!p) { s.img.removeAttribute('src'); s.img.style.display = 'none'; clearDraw(); return; }
   try {
     const cv = await processedCanvas(p);
     if (!photoCtx.list[photoCtx.idx + dir] || photoCtx.list[photoCtx.idx + dir].id !== p.id) return; /* moved on */
     s.img.src = cv.toDataURL('image/jpeg', 0.92); s.img.style.display = '';
-    if (s.url) { URL.revokeObjectURL(s.url); s.url = null; }
-    if (p.drawingBlob) { s.url = URL.createObjectURL(p.drawingBlob); s.draw.src = s.url; s.draw.style.display = ''; }
-    else { s.draw.removeAttribute('src'); s.draw.style.display = 'none'; }
+    clearDraw();
+    if (p.drawingBlob) {
+      const r = await resolveDrawSrc(p);
+      if (!photoCtx.list[photoCtx.idx + dir] || photoCtx.list[photoCtx.idx + dir].id !== p.id) {
+        if (r && r.obj) URL.revokeObjectURL(r.src);
+        return; /* moved on while resolving */
+      }
+      if (r) { s.draw.src = r.src; if (r.obj) s.drawUrl = r.src; s.draw.style.display = ''; }
+    }
     applyPv();
-  } catch (e) { s.img.style.display = 'none'; s.draw.style.display = 'none'; }
+  } catch (e) { s.img.style.display = 'none'; clearDraw(); }
 }
 async function openPhoto(list, idx, rollId) {
   photoCtx = { list, idx, rollId };
@@ -1173,19 +1351,34 @@ async function openPhoto(list, idx, rollId) {
   $('#view-photo').classList.remove('ui-hide');
   go('photo'); await showPhoto();
 }
+let showSeq = 0;
 async function showPhoto() {
   const p = photoCtx.list[photoCtx.idx]; if (!p) return;
+  /* v0.1.19: showPhoto is async and was re-enterable — a stale call
+     finishing late could revoke the URL the current photo's layer was
+     loading from, or paint its own layer over the new photo. The
+     sequence token makes only the latest call touch the DOM. */
+  const seq = ++showSeq;
   let cv;
   try { cv = await processedCanvas(p); }
   catch (e) { console.error('showPhoto: photo could not be rendered', e); back(); return; }
+  if (seq !== showSeq) return;
   /* the drawing layer stays a lossless PNG overlay (see #photoDraw in the
      stylesheet): baking it into this JPEG smeared the line colours */
   photoImg.src = cv.toDataURL('image/jpeg', 0.92);
+  /* detach the old layer first, then revoke its URL (never the reverse),
+     and show the new layer only once its src is proven decodable */
+  photoDraw.style.display = 'none'; photoDraw.removeAttribute('src');
   if (drawObjUrl) { URL.revokeObjectURL(drawObjUrl); drawObjUrl = null; }
   if (p.drawingBlob) {
-    drawObjUrl = URL.createObjectURL(p.drawingBlob);
-    photoDraw.src = drawObjUrl; photoDraw.style.display = '';
-  } else { photoDraw.removeAttribute('src'); photoDraw.style.display = 'none'; }
+    const r = await resolveDrawSrc(p);
+    if (seq !== showSeq) { if (r && r.obj) URL.revokeObjectURL(r.src); return; }
+    if (r) {
+      photoDraw.src = r.src;
+      if (r.obj) drawObjUrl = r.src;
+      photoDraw.style.display = '';
+    }
+  }
   for (const el of [photoImg, photoDraw]) { el.classList.remove('swap'); void el.offsetWidth; el.classList.add('swap'); }
   if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
@@ -1330,7 +1523,7 @@ async function renderBoard() {
   let cellIdx = 0;
   for (const p of favs) {
     let cv = null;
-    try { cv = await processedCanvas(p); } catch (e) { console.error('renderBoard: photo failed', p.id, e); }
+    try { cv = await displayCanvas(p); } catch (e) { console.error('renderBoard: photo failed', p.id, e); }
     if (token !== renderSeq.board) return;
     const cell = document.createElement('div'); cell.className = 'cell'; cell.dataset.id = p.id;
     cell.style.animationDelay = Math.min(cellIdx++ * 30, 240) + 'ms';
@@ -1377,7 +1570,47 @@ function canvasBlobSafe(cv, type = 'image/png') {
     } catch (e) { clearTimeout(timer); viaDataUrl(); }
   });
 }
+/* canvas -> Blob via an explicit toDataURL round-trip (the fallback
+   path of canvasBlobSafe, exposed for the decode check below) */
+function canvasDataUrlBlob(cv, type = 'image/png') {
+  try {
+    const url = cv.toDataURL(type);
+    const bin = atob(url.split(',')[1]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new Blob([arr], { type });
+  } catch (e) { return null; }
+}
+/* v0.1.19: a canvas blob is only fit to store once it is proven to
+   decode as an image. v0.1.18 verified size > 0 after read-back, but a
+   non-empty blob can still be undecodable — and exactly such a layer
+   later surfaced in the viewer as a broken-image placeholder with the
+   drawing missing. Prefer the toBlob result; if it does not decode,
+   fall back to the dataURL-derived blob; if neither decodes, return
+   null so the caller fails the save instead of storing a broken layer. */
+async function verifiedCanvasBlob(cv) {
+  const b = await canvasBlobSafe(cv);
+  if (b && await probeBlob(b)) return b;
+  const alt = canvasDataUrlBlob(cv);
+  if (alt && await probeBlob(alt)) return alt;
+  return null;
+}
 const drawCv = $('#drawCanvas'), drawCtx = drawCv.getContext('2d');
+/* v0.1.25: keep iOS Safari from starting a selection / long-press
+   callout while painting (the blue highlight). The CSS in style.css
+   (#view-draw user-select / touch-callout / ::selection) is the main
+   defence; here: no draggable images on the paint screen, context
+   menu suppressed screen-wide, and touchstart on the drawing stage
+   itself is preventDefault()ed so a long press there cannot begin a
+   selection gesture. The stage handler is scoped to the canvases —
+   the draw canvas's own pointer handlers (which already
+   preventDefault on pointerdown) and the tool buttons are untouched,
+   so drawing, pinch and Undo behave exactly as before. */
+document.querySelectorAll('#view-draw img').forEach(im => { im.draggable = false; });
+$('#view-draw').addEventListener('contextmenu', e => e.preventDefault());
+document.querySelector('.draw-stage').addEventListener('touchstart', e => {
+  if (e.target === drawCv || e.target === $('#baseCanvas')) e.preventDefault();
+}, { passive: false });
 /* color picker: any color via the OS picker; the swatch shows the current color */
 const colorInput = $('#penColor'), colorSwatch = $('#colorSwatch');
 function syncSwatch() { colorSwatch.style.background = penColor; }
@@ -1414,7 +1647,7 @@ async function openDraw(photo) {
      redrawn onto drawCv, so regenerate the layer from them and persist. */
   if (strokes.length && !drawPhoto.drawingBlob) {
     try {
-      const b = await canvasBlobSafe(drawCv);
+      const b = await verifiedCanvasBlob(drawCv);
       if (b) {
         drawPhoto.drawingBlob = b;
         const rec = (await dbGet('photos', drawPhoto.id)) || drawPhoto;
@@ -1438,15 +1671,18 @@ async function openDraw(photo) {
    never thicker. */
 /* width of the stroke at one point, shared by segment drawing and the
    end dots below so live preview and final redraw agree exactly (the
-   v0.1.12 no-fattening rule). v0.1.18: the taper floor rises from 0.25
-   to 0.55 — at 0.25 the first/last millimetres of a stroke narrowed to
-   a thin spike and read as angular, however round the cap was; the core
-   width (taper 1 mid-stroke) is unchanged. */
+   v0.1.12 no-fattening rule).
+   v0.1.24: the taper is abolished (it existed as a floor of 0.55 in
+   v0.1.18, 0.25 before). A stroke now keeps its nominal pen width
+   from the first point to the last: the per-point speed/pressure
+   factor is clamped so it can make the line THICKER (factors above 1
+   are kept) but never thinner than nominal. Roundness at the ends
+   comes from lineCap round plus the end dots stamped at this same
+   width in strokePath — the shape is a semicircle, not a spike.
+   ib / nRaw / final are kept in the signature so every caller (live
+   segments, Chaikin final redraw, end dots) stays the same shape. */
 function widthAtPoint(s, pt, ib, nRaw, final) {
-  const taperIn = Math.min(1, ib / 6);
-  const taperOut = final ? Math.min(1, (nRaw - ib) / 6) : 1;
-  const taper = Math.min(taperIn, taperOut) * 0.45 + 0.55;
-  return Math.max(0.6, PEN_WIDTHS[s.w] * pt.w * taper);
+  return PEN_WIDTHS[s.w] * Math.max(pt.w, 1);
 }
 function strokeSegment(ctx, s, i, final) {
   const a = s.points[i - 1], b = s.points[i];
@@ -1498,15 +1734,15 @@ function strokePath(ctx, s, final = true) {
   if (!s.points.length) return;
   ctx.strokeStyle = s.color; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   /* no bleed: a single fully opaque, crisp pass only — no halo, no shadow,
-     no blurred underlay. Taper (entry/exit) and speed/pressure width stay. */
+     no blurred underlay. Speed/pressure width variation stays, clamped
+     to never go below nominal (widthAtPoint, v0.1.24). */
   ctx.globalAlpha = 1; ctx.shadowBlur = 0;
   if (s.points.length === 1) {
-    /* a tap: one round dot, a pen dab at (nearly) the pen's nominal
-       width. The stored w of a lone point is just the 0.3 entry value,
-       which would stamp a near-invisible speck; this case has no core
-       width to preserve, so the dab uses the full width factor. */
+    /* a tap: one round dot at exactly the nominal pen diameter
+       (v0.1.24: the stored w of a lone point is the 0.5 entry value,
+       which the clamp raises to the full width factor 1). */
     const p = s.points[0];
-    stampDot(ctx, s, p, Math.max(0.6, PEN_WIDTHS[s.w] * Math.max(p.w, 0.85)));
+    stampDot(ctx, s, p, PEN_WIDTHS[s.w] * Math.max(p.w, 1));
     return;
   }
   const eff = final && s.points.length >= 4 ? { color: s.color, w: s.w, points: chaikinPoints(s.points), nRaw: s.points.length } : s;
@@ -1568,8 +1804,9 @@ function clampDrawPan() {
     if (ptrs.size === 2) { startPinch(); return; }
     if (ptrs.size > 2 || blocked) return;
     const p = canvasPos(e);
-    /* v0.1.18: the entry point starts at w 0.5 (was 0.3) so the head of
-       the stroke is fuller and rounder from the first pixel */
+    /* the entry point stores w 0.5; since v0.1.24 widthAtPoint clamps
+       every factor to >= 1, the head renders at full nominal width
+       from the first pixel (no taper) */
     curStroke = { color: penColor, w: penWidthIdx, points: [{ x: p.x, y: p.y, w: 0.5 }] };
     strokes.push(curStroke); last = p; lastT = performance.now();
     /* v0.1.18: stamp the start dot immediately, at exactly the width the
@@ -1664,7 +1901,7 @@ $('#btnDrawDone').addEventListener('click', async () => {
   drawSaving = true;
   try {
     const strokesCopy = JSON.parse(JSON.stringify(strokes));
-    let blob = strokesCopy.length ? await canvasBlobSafe(drawCv) : null;
+    let blob = strokesCopy.length ? await verifiedCanvasBlob(drawCv) : null;
     if (strokesCopy.length && !blob) throw new Error('drawing layer could not be created');
     let verified = null;
     for (let attempt = 0; attempt < 2 && !verified; attempt++) {
@@ -1673,11 +1910,13 @@ $('#btnDrawDone').addEventListener('click', async () => {
       rec.drawingBlob = blob;
       await dbPut('photos', rec);
       const rb = await dbGet('photos', drawPhoto.id);
+      /* v0.1.19: the read-back check also proves the stored layer
+         DECODES (probeBlob), not merely that it is non-empty */
       if (rb && (rb.strokes || []).length === strokesCopy.length &&
-          (strokesCopy.length === 0 ? !rb.drawingBlob : !!(rb.drawingBlob && rb.drawingBlob.size > 0))) {
+          (strokesCopy.length === 0 ? !rb.drawingBlob : await probeBlob(rb.drawingBlob))) {
         verified = rb;
       } else if (attempt === 0 && strokesCopy.length) {
-        blob = await canvasBlobSafe(drawCv); /* regenerate and retry once */
+        blob = await verifiedCanvasBlob(drawCv); /* regenerate and retry once */
         if (!blob) break;
       }
     }
@@ -1750,6 +1989,31 @@ $('#btnInstall').addEventListener('click', async () => {
 $('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; if (!settings.testMode) $('#camDiag').classList.add('hidden'); saveSettings(); });
 $('#chkShutterSound').addEventListener('change', e => { settings.shutterSound = e.target.checked; saveSettings(); });
 $('#chkRollSound').addEventListener('change', e => { settings.rollSound = e.target.checked; saveSettings(); });
+/* v0.1.20: the whole settings row is the tap target, not just the
+   button's text or the switch itself. A tap anywhere on an action row
+   (icon disc, note text, empty right side) triggers its button; a tap
+   anywhere on a switch row toggles its checkbox. Double-firing is
+   excluded structurally: a tap that lands on the control itself is
+   left to the control's own handling, and for switch rows the label's
+   native click-forwarding is preventDefault()ed when we toggle
+   programmatically (the forwarded click would toggle a second time).
+   Display-only rows (storage usage) get no handler. */
+document.querySelectorAll('#view-settings .srow').forEach(row => {
+  const btn = row.querySelector('button.srow-btn');
+  const chk = row.querySelector('input[type="checkbox"]');
+  if (!btn && !chk) return;
+  row.classList.add('srow-tap');
+  row.addEventListener('click', e => {
+    if (btn) {
+      if (e.target.closest('button')) return; /* the button itself was tapped: its handler runs */
+      btn.click();
+    } else if (chk) {
+      if (e.target === chk) return; /* the switch itself was tapped: native toggle proceeds */
+      e.preventDefault(); /* stop the <label> forwarding this click to the checkbox */
+      chk.click();
+    }
+  });
+});
 /* delete everything except favourites. Starred photos stay usable from
    the favourites screen; their records are NOT rewritten (v0.1.13, see
    the favourite-preservation note at cleanupExpired) — clearing the

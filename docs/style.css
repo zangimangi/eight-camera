@@ -55,12 +55,14 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #camToast{position:absolute;left:50%;transform:translateX(-50%);bottom:184px;background:rgba(18,18,20,.9);border-radius:999px;padding:9px 16px;font-size:13px;color:#eee;white-space:nowrap;z-index:6}
 #camDiag{position:absolute;left:10px;right:10px;bottom:202px;background:rgba(0,0,0,.72);color:#9fe870;font-size:10.5px;line-height:1.5;font-family:ui-monospace,Menlo,monospace;padding:8px 10px;border-radius:8px;white-space:pre-line;word-break:break-all;z-index:6;pointer-events:none}
 .cam-bottom{position:absolute;left:0;right:0;bottom:0;padding:6px calc(var(--safe-r) + 24px) calc(var(--safe-b) + 22px) calc(var(--safe-l) + 24px);display:flex;align-items:center;justify-content:space-between;background:linear-gradient(0deg,rgba(0,0,0,.42),transparent);z-index:4}
-/* red resin shutter: machined metal outer ring / resin dome / press travel, in three layers */
-#shutterBtn{position:relative;width:76px;height:76px;border-radius:50%;flex:none;border:none;background:radial-gradient(circle at 36% 28%,#55555c,#2b2b30 58%,#17171a);box-shadow:0 0 0 1px rgba(255,255,255,.22),0 6px 16px rgba(0,0,0,.6),inset 0 2px 3px rgba(255,255,255,.28),inset 0 -3px 6px rgba(0,0,0,.7)}
-#shutterBtn::after{content:"";position:absolute;inset:3px;border-radius:50%;box-shadow:inset 0 2px 5px rgba(0,0,0,.85);pointer-events:none}
-.shutter-dome{position:absolute;inset:8px;border-radius:50%;background:radial-gradient(circle at 37% 27%,#ef7a5f 0%,#dd3c20 38%,#c22410 68%,#9c1104 100%);box-shadow:0 3px 7px rgba(0,0,0,.55),inset 0 -6px 9px rgba(90,4,0,.5),inset 0 2px 3px rgba(255,255,255,.22);transition:transform .05s ease-out,box-shadow .05s ease-out;pointer-events:none}
+/* shutter (v0.1.26: iPhone-style white — the red resin dome read as a
+   video record button. White outer ring / white-to-light-grey disc /
+   press travel, in three layers; red is gone from the shutter) */
+#shutterBtn{position:relative;width:76px;height:76px;border-radius:50%;flex:none;border:none;background:radial-gradient(circle at 36% 28%,#ffffff,#f0f0ec 55%,#d9d9d3);box-shadow:0 0 0 1px rgba(0,0,0,.4),0 6px 16px rgba(0,0,0,.6),inset 0 2px 3px rgba(255,255,255,.9),inset 0 -3px 6px rgba(0,0,0,.28)}
+#shutterBtn::after{content:"";position:absolute;inset:3px;border-radius:50%;box-shadow:inset 0 1px 3px rgba(0,0,0,.3);pointer-events:none}
+.shutter-dome{position:absolute;inset:8px;border-radius:50%;background:radial-gradient(circle at 37% 27%,#ffffff 0%,#f5f5f2 42%,#e3e3de 75%,#cfcfc9 100%);box-shadow:0 0 0 1px rgba(0,0,0,.16),0 3px 7px rgba(0,0,0,.45),inset 0 -6px 9px rgba(0,0,0,.14),inset 0 2px 3px rgba(255,255,255,.95);transition:transform .05s ease-out,box-shadow .05s ease-out;pointer-events:none}
 .shutter-dome::before{content:"";position:absolute;left:16%;top:9%;width:42%;height:25%;border-radius:50%;background:radial-gradient(ellipse at center,rgba(255,255,255,.34),rgba(255,255,255,0) 70%);transform:rotate(-18deg)}
-#shutterBtn:active .shutter-dome{transform:translateY(2.5px) scale(.975);box-shadow:0 1px 2px rgba(0,0,0,.55),inset 0 -2px 4px rgba(90,4,0,.5),inset 0 7px 11px rgba(90,4,0,.45)}
+#shutterBtn:active .shutter-dome{transform:translateY(2.5px) scale(.975);box-shadow:0 0 0 1px rgba(0,0,0,.16),0 1px 2px rgba(0,0,0,.5),inset 0 -2px 4px rgba(0,0,0,.16),inset 0 7px 11px rgba(0,0,0,.2)}
 #shutterBtn:disabled{filter:grayscale(.75) brightness(.55)}
 .round-btn{width:50px;height:50px;border-radius:50%;background:#232327;color:#f2f2ee;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;border:1px solid rgba(0,0,0,.55);box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 2px 7px rgba(0,0,0,.4);transition:transform .07s ease-out,background .15s}
 .round-btn:active{transform:scale(.93);background:#17171a}
@@ -159,6 +161,15 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .draw-stage{position:relative;flex:1;margin-top:calc(var(--safe-t) + 68px);touch-action:none;background:#000}
 .draw-stage canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:100%;max-height:100%;width:auto;height:auto}
 #drawCanvas{touch-action:none}
+/* ============ v0.1.25: no selection highlight / callout on the paint screen ============
+   iOS Safari could start a text/image selection while painting and
+   wash the screen with its blue selection highlight (long-press
+   callout, drag-select). Everything under #view-draw is made
+   unselectable and callout-free; selection colour is transparent as
+   a belt-and-braces measure. Scoped to the paint screen only. */
+#view-draw, #view-draw *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#view-draw ::selection{background:transparent;color:inherit}
+#view-draw img, #view-draw canvas{-webkit-user-drag:none}
 /* thin, compact toolbar */
 .draw-tools{flex:none;display:flex;align-items:center;gap:8px;padding:7px 12px calc(env(safe-area-inset-bottom,0px) + 8px);background:rgba(21,21,23,.96);border-top:1px solid rgba(255,255,255,.08)}
 /* grouped clusters: colour | widths | undo-redo pair | clear */
@@ -413,8 +424,8 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
    .pressing (set on pointerdown) snaps in fast and deep (4px) with the inner
    shadow deepening; :active mirrors it for keyboard/mouse paths */
 .shutter-dome{transition:transform .3s cubic-bezier(.34,1.45,.44,1),box-shadow .3s cubic-bezier(.34,1.45,.44,1)}
-#shutterBtn.pressing .shutter-dome{transform:translateY(4px) scale(.96);box-shadow:0 1px 2px rgba(0,0,0,.55),inset 0 -2px 3px rgba(90,4,0,.5),inset 0 9px 13px rgba(90,4,0,.55);transition:transform .06s ease-out,box-shadow .06s ease-out}
-#shutterBtn:active .shutter-dome{transform:translateY(4px) scale(.96);box-shadow:0 1px 2px rgba(0,0,0,.55),inset 0 -2px 3px rgba(90,4,0,.5),inset 0 9px 13px rgba(90,4,0,.55)}
+#shutterBtn.pressing .shutter-dome{transform:translateY(4px) scale(.96);box-shadow:0 0 0 1px rgba(0,0,0,.16),0 1px 2px rgba(0,0,0,.5),inset 0 -2px 3px rgba(0,0,0,.18),inset 0 9px 13px rgba(0,0,0,.24);transition:transform .06s ease-out,box-shadow .06s ease-out}
+#shutterBtn:active .shutter-dome{transform:translateY(4px) scale(.96);box-shadow:0 0 0 1px rgba(0,0,0,.16),0 1px 2px rgba(0,0,0,.5),inset 0 -2px 3px rgba(0,0,0,.18),inset 0 9px 13px rgba(0,0,0,.24)}
 /* viewer neighbours (peek): same geometry as the main photo, JS-positioned */
 #photoStage .peek{position:absolute;left:50%;top:50%;max-width:100%;max-height:100%;transform-origin:center;pointer-events:none;user-select:none;-webkit-user-drag:none;touch-action:none}
 /* press hierarchy: main routes react with scale + shadow, text routes with
@@ -542,6 +553,8 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .disc{width:30px;height:30px;border-radius:50%;background:#efede6;border:1px solid rgba(60,45,20,.1);display:flex;align-items:center;justify-content:center;color:var(--ink);flex:none}
 .disc-brass{color:var(--brass)}
 .srow-main{flex:1;min-width:0;display:block}
+.srow-tap{cursor:pointer;-webkit-tap-highlight-color:transparent}
+.srow-tap:active{background:rgba(60,45,20,.06)}
 .srow-btn{font-size:14.5px;color:var(--ink);padding:2px 0;text-align:left}
 .srow-btn.danger{color:var(--verm)}
 .srow.danger .disc{color:var(--verm)}
