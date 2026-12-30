@@ -1,13 +1,24 @@
 'use strict';
-const APP_VERSION = '0.1.26';
+const APP_VERSION = '0.1.27';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
 const SET_KEY = 'eight-camera-settings';
-let settings = { flash: 'auto', shutterSound: true, rollSound: true, testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
+let settings = { flash: 'auto', shutterSound: true, rollSound: true, testUnlocked: false, testMode: false, devEpoch: 0, seen: false, dayBase: { date: '', count: 0 } };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) {}
+/* developer-state generation (v0.1.27): whenever DEV_EPOCH advances, a device
+   that had the developer section unlocked / test mode on is reset to locked /
+   off on first boot of the new generation. Normal settings (flash, sounds,
+   dayBase, seen) and all photo data are untouched. */
+const DEV_EPOCH = 2;
+if (settings.devEpoch !== DEV_EPOCH) {
+  settings.testUnlocked = false;
+  settings.testMode = false;
+  settings.devEpoch = DEV_EPOCH;
+  try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {}
+}
 function saveSettings() { try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {} }
 
 /* ---------- utils ---------- */
@@ -2085,14 +2096,34 @@ $('#btnWipe').addEventListener('click', async () => {
   renderSettings(); updateCounters();
   }, detail);
 });
-/* hidden test mode: 5 taps on version within 1s */
+/* hidden test mode (v0.1.27, method 2): long-press the version label for
+   2 seconds, release, then tap it 3 times within 3 seconds. A long-press
+   alone, taps alone, and the old 5-tap sequence no longer unlock. */
 (() => {
-  let taps = [];
-  $('#versionLabel').addEventListener('click', () => {
-    const now = Date.now();
-    taps = taps.filter(t => now - t < 1000); taps.push(now);
-    if (taps.length >= 5) {
-      taps = [];
+  const el = $('#versionLabel');
+  let pressTimer = null, longPressed = false, armedUntil = 0, taps = 0, suppressClick = false;
+  el.addEventListener('pointerdown', () => {
+    longPressed = false;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => { longPressed = true; }, 2000);
+  });
+  const endPress = () => {
+    clearTimeout(pressTimer);
+    if (longPressed) {
+      longPressed = false;
+      suppressClick = true; /* the release click of the long-press is not a tap */
+      armedUntil = Date.now() + 3000;
+      taps = 0;
+    }
+  };
+  el.addEventListener('pointerup', endPress);
+  el.addEventListener('pointercancel', () => { clearTimeout(pressTimer); longPressed = false; });
+  el.addEventListener('click', () => {
+    if (suppressClick) { suppressClick = false; return; }
+    if (Date.now() > armedUntil) { taps = 0; return; }
+    taps++;
+    if (taps >= 3) {
+      armedUntil = 0; taps = 0;
       settings.testUnlocked = !settings.testUnlocked;
       if (!settings.testUnlocked) settings.testMode = false;
       saveSettings(); renderSettings();

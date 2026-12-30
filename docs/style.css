@@ -7,7 +7,7 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
 :root{
   --bg:#111113; --ink:#17171a; --paper:#f3f0ea; --paper-card:#fffdf9; --paper-warm:#eae5da;
-  --accent:#0a84ff; --danger:#d8230f; --danger-ink:#ff6961;
+  --accent:#1b1b1e; --danger:#d8230f; --danger-ink:#ff6961;
   --text-dark:#f2f2ee; --muted-light:#8e8e89; --muted-warm:#8e8a7d;
   --radius-card:16px; --radius-sheet:20px; --radius-pill:999px; --radius-thumb:2px;
   --border-light:rgba(60,45,20,.08); --border-dark:rgba(255,255,255,.08);
@@ -78,7 +78,7 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .view.light .bar{background:rgba(253,251,246,.92);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-bottom:1px solid rgba(60,45,20,.08)}
 .bar h1{font-size:16.5px;font-weight:600;margin:0;letter-spacing:.02em;justify-self:center;text-align:center;max-width:52vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #btnBoard svg{display:block}
-.bar-btn{font-size:19px;padding:8px 10px;min-width:44px;color:#0a84ff;transition:opacity .1s}
+.bar-btn{font-size:19px;padding:8px 10px;min-width:44px;color:#17171a;transition:opacity .1s}
 .bar-btn:active{opacity:.45}
 .bar-btn.wide{font-size:14.5px}
 .bar.overlay{position:absolute;top:0;left:0;right:0;z-index:6;color:#fff;background:linear-gradient(180deg,rgba(0,0,0,.5),transparent);border-bottom:none}
@@ -120,7 +120,7 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .grid .cell .fav-mark{position:absolute;right:8px;bottom:18px;color:#ffd60a;font-size:13px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6));pointer-events:none}
 .grid .cell .check{position:absolute;top:8px;right:8px;width:23px;height:23px;border-radius:50%;border:2px solid #fff;background:rgba(0,0,0,.25);display:none;align-items:center;justify-content:center;color:#fff;font-size:13px}
 .grid.selecting .cell .check{display:flex}
-.grid .cell.sel .check{background:#0a84ff;border-color:#0a84ff}
+.grid .cell.sel .check{background:#17171a;border-color:#17171a}
 .grid .cell.sel img{opacity:.72}
 .sel-bar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 14px calc(env(safe-area-inset-bottom,0px) + 10px);background:rgba(250,247,241,.96);border-top:1px solid rgba(60,45,20,.08)}
 .sel-bar button{border:1px solid #ddd8cc;border-radius:999px;padding:7px 13px;font-size:13px;background:#fffdf9}
@@ -351,7 +351,7 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 /* --- settings toggle: a real sliding switch --- */
 .switch-row input[type="checkbox"]{appearance:none;-webkit-appearance:none;width:48px;height:28px;border-radius:999px;background:rgba(255,255,255,.18);position:relative;cursor:pointer;transition:background .2s ease-out;flex:none;margin:0}
 .switch-row input[type="checkbox"]::after{content:"";position:absolute;top:2px;left:2px;width:24px;height:24px;border-radius:50%;background:#f2f2ee;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .2s var(--ease)}
-.switch-row input[type="checkbox"]:checked{background:#30d158}
+.switch-row input[type="checkbox"]:checked{background:#17171a}
 .switch-row input[type="checkbox"]:checked::after{transform:translateX(20px)}
 
 /* --- busy indicator for share / export --- */
@@ -403,7 +403,7 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #view-settings #btnDayReset{color:var(--ink);border-color:rgba(20,20,30,.28)}
 #view-settings .danger-zone{border:1px solid rgba(216,35,15,.28);background:rgba(216,35,15,.04);border-radius:12px;padding:12px;margin:8px 0}
 #view-settings .switch-row input[type="checkbox"]{background:rgba(20,20,30,.22)}
-#view-settings .switch-row input[type="checkbox"]:checked{background:#30d158}
+#view-settings .switch-row input[type="checkbox"]:checked{background:#17171a}
 #view-settings #versionLabel{color:var(--muted-warm)}
 #view-settings #installGuide{color:#55534c}
 
