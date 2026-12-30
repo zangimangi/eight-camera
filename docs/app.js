@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.27';
+const APP_VERSION = '0.1.28';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -883,7 +883,9 @@ $('#fileCapture').addEventListener('change', async e => {
     catch (err) { try { bmp = await createImageBitmap(file); } catch (err2) {} }
     if (!bmp) { showCamMsg('写真を読み込めませんでした'); return; }
     const vw = bmp.width, vh = bmp.height;
-    const targetAR = 3 / 2; let sw = vw, sh = vw / targetAR;
+    /* v0.1.28: the finder is a fixed portrait 2:3 LCD now, so the file
+       fallback crops to the same portrait 2:3 (was: fixed landscape 3:2) */
+    const targetAR = 2 / 3; let sw = vw, sh = vw / targetAR;
     if (sh > vh) { sh = vh; sw = vh * targetAR; }
     const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
     const scale = Math.min(1, 1600 / Math.max(sw, sh));
@@ -936,13 +938,18 @@ async function updateCounters(pop) {
     setTimeout(() => { if (!rollJustCompleted) updateCounters(); }, 1300); /* now show the new roll's count */
   }
   document.querySelectorAll('#remainSeg i').forEach((s, i) => s.classList.toggle('off', i >= remain));
-  $('#todayRemain').textContent = '今日 あと' + left;
+  /* v0.1.28: the LCD header shows a battery glyph (HTML) + this number only */
+  $('#todayRemain').textContent = '' + left;
   $('#shutterBtn').disabled = left <= 0 || capturing;
 }
 const FLASH_LABELS = { on: 'オン', off: 'オフ', auto: 'オート' };
 function renderFlash() {
   $('#flashLabel').textContent = FLASH_LABELS[settings.flash];
   $('#btnFlash').classList.toggle('off', settings.flash === 'off');
+  $('#flashLabel').classList.toggle('off', settings.flash === 'off');
+  /* v0.1.28: the in-LCD flash indicator follows the same mode
+     (auto = bolt + A, on = bolt only, off = bolt with a slash) */
+  const lf = $('#lcdFlash'); if (lf) lf.dataset.mode = settings.flash;
 }
 $('#btnFlash').addEventListener('click', () => {
   settings.flash = settings.flash === 'auto' ? 'on' : settings.flash === 'on' ? 'off' : 'auto';
