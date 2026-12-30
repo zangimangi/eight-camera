@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.30';
+const APP_VERSION = '0.1.31';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -500,8 +500,16 @@ async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
     let s = null;
     try {
-      /* minimal constraints: facingMode is ideal-only, no exact size/framerate (iOS OverconstrainedError guard) */
-      s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      /* all-ideal constraints (never OverconstrainedError): facing mode
+         plus a high resolution ask since v0.1.31 — the LCD view canvas
+         renders at up to 3x the display size, and a default-resolution
+         stream (often 1280x720 or less) was the ceiling on how sharp
+         the finder could look. 1920x1440 (4:3) is what iPhone rear
+         cameras offer for video; the portrait 2:3 crop uses the full
+         frame height, so height is what matters. Capture output is
+         unchanged: it centre-crops the same LCD-box aspect and caps
+         the long side at 1600px regardless of stream size. */
+      s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
     } catch (e) {
       s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
     }
@@ -977,7 +985,8 @@ function renderFlash() {
    v0.1.30: real-device feedback — the v0.1.29 pass (view at fixed
    164x246, HUD at 183x275, both pixelated) was too coarse, too "bit".
    The backing stores now track the LCD box (see sizeLcdCanvases:
-   view at 2x display size, HUD at 1x) and both canvases upscale
+   view at 2x display size — DPR-following up to 3x since v0.1.31 —
+   HUD at 1x) and both canvases upscale
    smoothly (image-rendering: auto). drawHud() still lays out in the
    183x275 design space and scales by the backing-store factor, so
    positions and relative sizes are unchanged. */
@@ -998,10 +1007,18 @@ function drawHud() {
      by S by hand to keep the same look as the 1x design */
   g.shadowColor = 'rgba(0,0,0,0.55)'; g.shadowBlur = 2 * S; g.shadowOffsetX = S; g.shadowOffsetY = S;
   /* counter: remaining shots + segment bar (yellow on the last shot,
-     brief pop right after a shot, glow when a roll completes) */
+     brief fade right after a shot, glow when a roll completes).
+     v0.1.31: the post-shot feedback used to also translate the whole
+     counter group up by 1.5 design units (= 3 backing px) for 170ms —
+     on device that read as the counter physically jumping at every
+     shot (user report). The feedback is now opacity-only: the counter
+     is drawn at exactly the same coordinates in every state. (The DOM
+     HUD's old CSS @keyframes pop has a translate too, but that layer
+     has been visibility:hidden since v0.1.29 and cannot be seen; the
+     canvas was the visible shifter.) */
   const main = hudState.remain === 1 ? '#ffd60a' : '#fff';
   g.save();
-  if (Date.now() - hudState.popAt < 170) { g.globalAlpha = .55; g.translate(0, -1.5); }
+  if (Date.now() - hudState.popAt < 170) { g.globalAlpha = .55; }
   if (Date.now() < hudState.glowUntil) { g.shadowColor = 'rgba(255,255,255,.9)'; g.shadowBlur = 6 * S; }
   g.fillStyle = main;
   g.font = '700 8.5px ui-monospace, Menlo, monospace';
@@ -1100,13 +1117,20 @@ const lcdScreenEl = document.querySelector('.lcd-screen');
    canvas at 1x (drawHud writes in a fixed 183x275 design space and
    scales by the backing-store factor). Resizing a canvas clears it,
    so the HUD is redrawn immediately; the view canvas repaints on the
-   next animation frame anyway. */
+   next animation frame anyway.
+   v0.1.31: the view canvas factor follows the device pixel ratio
+   (capped at 3) instead of a fixed 2x — on a DPR-3 phone the 2x store
+   was still being upscaled ~1.5x on screen. Paired with the higher
+   getUserMedia ask in startCamera and the halved dot overlay in
+   style.css. The HUD canvas stays 1x (its design-space scaling is a
+   deliberate look, and its content is vector-drawn each state change). */
 function sizeLcdCanvases() {
   if (!lcdScreenEl) return;
   const bw = lcdScreenEl.clientWidth, bh = lcdScreenEl.clientHeight;
   if (!bw || !bh) return;
   if (lcdView) {
-    const w = Math.round(bw * 2), h = Math.round(bh * 2);
+    const f = Math.min(window.devicePixelRatio || 1, 3);
+    const w = Math.round(bw * f), h = Math.round(bh * f);
     if (lcdView.width !== w || lcdView.height !== h) { lcdView.width = w; lcdView.height = h; }
   }
   if (lcdHud) {

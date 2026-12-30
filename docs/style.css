@@ -500,8 +500,28 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 
 /* --- roll: black contact sheet, 2 large frames with numbers --- */
 #view-roll .grid{background:#1d1d20;gap:10px;padding:12px}
-#view-roll .grid .cell{background:#f8f6f1;padding:5px 5px 16px;aspect-ratio:auto;box-shadow:0 2px 6px rgba(0,0,0,.4)}
-#view-roll .grid .cell img{aspect-ratio:4/3;height:auto}
+/* v0.1.31: cells are portrait 2:3 and every photo is shown WHOLE
+   (object-fit: contain). The old rule forced the img into a 4:3 box
+   with cover, cutting the top/bottom off portrait shots and the
+   sides off landscape ones. Nothing is cropped in generation —
+   processedCanvas/displayCanvas keep the full frame — so this is a
+   display-side fix only. The img's background is the cell's own
+   paper colour #f8f6f1, so the contain bands read as part of the
+   frame rather than a letterbox. Scoped to #view-roll: the
+   favourites board keeps its square cover cells.
+   TECHNIQUE: the cell height comes from the pre-aspect-ratio
+   padding trick (height:0 + padding-bottom:150% of the cell width,
+   minus the 5px top padding), which is exact 2:3 at any width and
+   column count. Do NOT put aspect-ratio on the cell or make it a
+   flex column instead: both break Chrome's auto row sizing for
+   this grid (rows collapse to equal fractions of the container
+   height and the cells overlap — measured in v0.1.31 verification,
+   including a click-through failure on the desktop-width check).
+   The img is absolutely placed in the frame area (5px sides/top,
+   16px bottom strip left for the number and star). */
+#view-roll .grid .cell{background:#f8f6f1;padding:5px 5px 16px;aspect-ratio:auto;height:0;padding-bottom:calc(150% - 5px);box-shadow:0 2px 6px rgba(0,0,0,.4)}
+#view-roll .grid .cell img{position:absolute;left:5px;top:5px;width:calc(100% - 10px);height:calc(100% - 21px);object-fit:contain;background:#f8f6f1}
+#view-roll .grid .cell-broken{display:flex;align-items:center;justify-content:center}
 #view-roll .grid .cell .fav-mark{right:6px;bottom:3px;color:var(--brass);font-size:13px;filter:none}
 .cell-idx{position:absolute;left:6px;bottom:2px;font-size:9.5px;color:#8a8676;font-family:ui-monospace,Menlo,monospace;pointer-events:none}
 #view-roll:has(.grid.selecting) .grid{background:#26262a}
@@ -712,3 +732,29 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 #shutterBtn::before{content:"";position:absolute;inset:0;border-radius:50%;pointer-events:none;opacity:.30;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='90'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0.40 0 0 0 0 0.40 0 0 0 0 0.44 0 0 0 0.22 0'/%3E%3C/filter%3E%3Crect width='90' height='90' filter='url(%23g)'/%3E%3C/svg%3E")}
 .shutter-dome{inset:10px;background:radial-gradient(circle at 38% 28%,#ffffff 0%,#f6f6f3 40%,#e2e2de 74%,#c9c9c4 100%);box-shadow:0 0 0 1px rgba(50,50,60,.22),0 4px 9px rgba(35,35,48,.35),inset 0 -7px 11px rgba(95,95,108,.26),inset 0 2px 3px rgba(255,255,255,.95)}
 .shutter-dome::after{content:"";position:absolute;inset:0;border-radius:50%;pointer-events:none;opacity:.26;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='90'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3CfeColorMatrix values='0 0 0 0 0.45 0 0 0 0 0.45 0 0 0 0 0.48 0 0 0 0.18 0'/%3E%3C/filter%3E%3Crect width='90' height='90' filter='url(%23g)'/%3E%3C/svg%3E")}
+
+/* ============ v0.1.31: settings button must never touch the LCD ============
+   Real-device report (393x852, standalone): the settings pill sat ON
+   the bezel's top-right corner and hid the battery HUD. Root cause,
+   measured: the button hung 20px BELOW the header band — its top was
+   safe-t + 62 and its height 38, so its bottom edge (safe-t + 100)
+   crossed the band's bottom edge (safe-t + 80) into the stage — while
+   the LCD is centred in that stage and, whenever the height term of
+   its width formula binds, its bezel comes within ~4px of the stage
+   top. On the 390x844 / safe-area-0 harness that still left +7px;
+   with a real safe-t (47/59px) or a short viewport (375x667) the gap
+   measures exactly -16px. Two structural fixes:
+   - the button now lives fully inside the header band: top safe-t + 34,
+     bottom safe-t + 72, i.e. 8px clear of the band's bottom edge. The
+     bezel top can never rise above the stage top (= the band's bottom
+     edge), so "button bottom + >=8px <= bezel top" holds at every
+     aspect ratio and safe-area combination;
+   - the LCD height budget grows from 230px to 244px, so when the
+     height term binds the bezel keeps ~22px of slack inside the stage
+     instead of ~8px (at width-bound sizes nothing changes).
+   Also: the LCD dot overlay halves (.16 -> .08) — it was reading as a
+   visible screen-door over the picture and costing perceived quality
+   (see the v0.1.31 app.js note for the resolution side). */
+#btnSettings{top:calc(var(--safe-t) + 34px)}
+.finder-wrap{width:min(382px,97vw,calc((100dvh - var(--safe-t) - var(--safe-b) - 244px) * .6667))}
+.finder-wrap::before{opacity:.08}
