@@ -6,7 +6,7 @@ const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
 const SET_KEY = 'eight-camera-settings';
-let settings = { flash: 'auto', shutterSound: true, testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
+let settings = { flash: 'auto', shutterSound: true, rollSound: true, testUnlocked: false, testMode: false, seen: false, dayBase: { date: '', count: 0 } };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) {}
 function saveSettings() { try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {} }
 
@@ -579,6 +579,38 @@ function frameBrightness() {
   for (let i = 0; i < d.length; i += 4) s += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
   return s / (d.length / 4);
 }
+/* roll-complete chime (v0.1.14, user: 「ぴろん」): one bright note when a
+   roll is finished, played ~450ms after completion is detected so it
+   lands after the 8th shot's shutter sound, together with the counter
+   glow / "ロールが完成しました" message. A sine fundamental gliding
+   gently down (1568Hz -> 1047Hz over 220ms) with a quiet 2x harmonic —
+   a soft "pi-ron", not a square-wave beep. Controlled by its OWN
+   setting (settings.rollSound, default on), independent of the shutter
+   sound setting. The schedule is published for verification. */
+function rollCompleteSound() {
+  if (settings.rollSound === false) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const t = audioCtx.currentTime + 0.01;
+    const mk = (mult, peak, dur) => {
+      const o = audioCtx.createOscillator(); o.type = 'sine';
+      o.frequency.setValueAtTime(1567.98 * mult, t);
+      o.frequency.exponentialRampToValueAtTime(1046.5 * mult, t + 0.22);
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(peak, t + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + dur + 0.05);
+    };
+    mk(1, 0.26, 0.5);   /* fundamental */
+    mk(2, 0.07, 0.3);   /* soft harmonic sparkle */
+    window.__rollSoundSchedule = { version: '0.1.14', at: Date.now(), notes: [
+      { type: 'sine', from: 1567.98, to: 1046.5, glideMs: 220, peak: 0.26, dur: 0.5 },
+      { type: 'sine', from: 3135.96, to: 2093, glideMs: 220, peak: 0.07, dur: 0.3 }
+    ] };
+  } catch (e) {}
+}
 async function setTorch(on) {
   try {
     const track = stream && stream.getVideoTracks()[0];
@@ -811,6 +843,8 @@ async function updateCounters(pop) {
     cw.classList.remove('complete'); void cw.offsetWidth; cw.classList.add('complete');
     setTimeout(() => cw.classList.remove('complete'), 1200);
     showCamMsg('ロールが完成しました');
+    /* completion chime, slightly after the shutter sound of the 8th shot */
+    setTimeout(rollCompleteSound, 450);
     setTimeout(() => { if (!rollJustCompleted) updateCounters(); }, 1300); /* now show the new roll's count */
   }
   $('#todayRemain').textContent = '今日 あと' + left;
@@ -1628,6 +1662,7 @@ async function renderSettings() {
   updateStorageInfo();
   $('#chkTestMode').checked = !!settings.testMode;
   const snd = $('#chkShutterSound'); if (snd) snd.checked = settings.shutterSound !== false;
+  const rsnd = $('#chkRollSound'); if (rsnd) rsnd.checked = settings.rollSound !== false;
 }
 $('#btnInstall').addEventListener('click', async () => {
   if (deferredInstall) { deferredInstall.prompt(); deferredInstall = null; }
@@ -1635,6 +1670,7 @@ $('#btnInstall').addEventListener('click', async () => {
 });
 $('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; if (!settings.testMode) $('#camDiag').classList.add('hidden'); saveSettings(); });
 $('#chkShutterSound').addEventListener('change', e => { settings.shutterSound = e.target.checked; saveSettings(); });
+$('#chkRollSound').addEventListener('change', e => { settings.rollSound = e.target.checked; saveSettings(); });
 /* delete everything except favourites. Starred photos stay usable from
    the favourites screen; their records are NOT rewritten (v0.1.13, see
    the favourite-preservation note at cleanupExpired) — clearing the
