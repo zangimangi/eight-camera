@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.12';
+const APP_VERSION = '0.1.13';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -219,14 +219,35 @@ async function getOrCreateShootingRoll() {
   }
   return r;
 }
+/* ---------- favourite preservation (v0.1.13) ----------
+   A favourite is "detached" (permanent) once its roll is gone: either its
+   rollId was already nulled by an older version, or the roll record no
+   longer exists. Deletion flows NEVER rewrite a favourite's record.
+   Until v0.1.12 they detached favourites by re-putting the record with
+   rollId=null — and re-storing a record re-clones its photo Blob through
+   IndexedDB. On the user's iPhone that re-store is what left favourites
+   as star-marked "表示できません" placeholders after "delete
+   non-favourites": the record (and its star) survived, the image did not
+   (the same flows were verified byte-for-byte in Chromium, where the
+   re-store is harmless — the hazard is in the iOS storage layer).
+   Leaving the record completely untouched keeps the stored Blob exactly
+   as it was written at capture time. */
+/* read-back check: the record exists and its photo Blob still decodes */
+async function verifyFavoriteIntact(id) {
+  const rec = await dbGet('photos', id);
+  if (!rec || !rec.blob || !(rec.blob.size > 0)) return false;
+  try { const b = await createImageBitmap(rec.blob); const ok = b.width > 0; b.close(); return ok; }
+  catch (e) { return false; }
+}
 async function cleanupExpired() {
   const now = Date.now(); const rolls = await dbAll('rolls');
   for (const r of rolls) {
     if ((r.state === 'ready' || r.state === 'developed') && r.developAt && now - r.developAt > VIEW_MS()) {
       const photos = await photosOfRoll(r.id);
       for (const p of photos) {
-        if (p.favorite) { p.rollId = null; await dbPut('photos', p); procCache.delete(p.id); }
-        else await dbDel('photos', p.id);
+        /* favourites are left untouched (see the note above): deleting the
+           roll record is what detaches them */
+        if (!p.favorite) await dbDel('photos', p.id);
       }
       await dbDel('rolls', r.id);
     }
@@ -386,6 +407,14 @@ function showCamMsg(msg, isErr) {
   t.textContent = msg; t.classList.remove('hidden', 'shake'); void t.offsetWidth; if (isErr) t.classList.add('shake');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add('hidden'), settings.testMode ? 6000 : 2800);
+}
+/* app-wide toast (any screen): used so a failed save/delete is never silent */
+let appToastTimer = null;
+function showAppMsg(msg, isErr) {
+  const t = $('#appToast'); if (!t) return;
+  t.textContent = msg; t.classList.remove('hidden', 'shake'); void t.offsetWidth; if (isErr) t.classList.add('shake');
+  clearTimeout(appToastTimer);
+  appToastTimer = setTimeout(() => t.classList.add('hidden'), 3400);
 }
 /* test-mode diagnostics: last few events/errors on screen, for real-device debugging */
 const diagLines = [];
@@ -669,27 +698,34 @@ function daysLeft(roll) {
   const ms = roll.developAt + VIEW_MS() - Date.now();
   return Math.max(0, Math.ceil(ms / (24 * 3600 * 1000)));
 }
-/* Roll deletion that keeps favourites: starred photos are detached from the
-   roll (rollId=null, the same mechanism as expiry cleanup) and stay in the
-   favourites screen; everything else in the roll is deleted. */
+/* Roll deletion that keeps favourites: starred photos stay in the
+   favourites screen. Their records are NOT rewritten (v0.1.13, see the
+   favourite-preservation note at cleanupExpired): deleting the roll
+   record is what detaches them. Everything else in the roll is deleted. */
 async function deleteRollKeepFavorites(roll) {
   const photos = await photosOfRoll(roll.id);
   for (const p of photos) {
-    if (p.favorite) { p.rollId = null; await dbPut('photos', p); procCache.delete(p.id); }
-    else await dbDel('photos', p.id);
+    if (!p.favorite) await dbDel('photos', p.id);
   }
   await dbDel('rolls', roll.id);
 }
 function confirmDeleteRoll(roll, after) {
   (async () => {
     const photos = await photosOfRoll(roll.id);
-    const favN = photos.filter(p => p.favorite).length;
+    const favIds = photos.filter(p => p.favorite).map(p => p.id);
+    const favN = favIds.length;
     const detail = photos.length + '枚の写真を削除します。' +
       (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') +
       ' 元に戻せません。';
     askConfirm(fmtDateTime(roll.developAt) + ' のロールを削除しますか？', '削除', async () => {
       await deleteRollKeepFavorites(roll);
       if (after) after();
+      /* the favourites were never rewritten, but verify they still decode;
+         a failure here means the data was already damaged before this
+         deletion — say so instead of letting it surface as a placeholder */
+      let bad = 0;
+      for (const id of favIds) { if (!(await verifyFavoriteIntact(id))) bad++; }
+      if (bad) showAppMsg('お気に入り ' + bad + '枚の画像データを確認できませんでした', true);
     }, detail);
   })();
 }
@@ -917,8 +953,11 @@ function stepPhoto(d) {
 }
 $('#btnFav').addEventListener('click', async () => {
   const p = photoCtx.list[photoCtx.idx]; if (!p) return;
-  if (!p.favorite && !p.rollId) return;
-  if (p.favorite && !p.rollId) return; // detached favorite: permanent, cannot unmark
+  /* a photo whose roll is gone (rollId nulled by an older version, or the
+     roll record deleted) is detached: a detached favourite is permanent
+     and cannot be unmarked, and a detached non-favourite (which should
+     not exist) cannot be marked — either way there is nothing to toggle */
+  if (!p.rollId || !(await dbGet('rolls', p.rollId))) return;
   p.favorite = !p.favorite; await dbPut('photos', p);
   $('#btnFav').classList.toggle('on', p.favorite);
 });
@@ -1014,6 +1053,34 @@ async function renderBoard() {
 /* ---------- drawing ---------- */
 const PEN_WIDTHS = [10, 20, 36]; // px at 1600px-wide canvas
 let drawPhoto = null, strokes = [], redoStack = [], penColor = '#1c1c1e', penWidthIdx = 1, curStroke = null;
+let drawSaving = false;
+/* canvas -> Blob that cannot silently hang or come back null (v0.1.13).
+   The old save path awaited canvas.toBlob directly: if the callback never
+   fires or fires with null (seen on iOS under memory pressure), the save
+   handler stalled before dbPut/navigation with no error anywhere — the
+   user's "完了を押しても何も起きない". Here a 2.5s watchdog and a
+   toDataURL fallback guarantee the promise settles with a Blob or null. */
+function canvasBlobSafe(cv, type = 'image/png') {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = b => { if (!done) { done = true; resolve(b || null); } };
+    const viaDataUrl = () => {
+      try {
+        const url = cv.toDataURL(type);
+        const bin = atob(url.split(',')[1]);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        finish(new Blob([arr], { type }));
+      } catch (e) { finish(null); }
+    };
+    let timer = setTimeout(viaDataUrl, 2500);
+    try {
+      if (typeof cv.toBlob === 'function') {
+        cv.toBlob(b => { clearTimeout(timer); if (b) finish(b); else viaDataUrl(); }, type);
+      } else { clearTimeout(timer); viaDataUrl(); }
+    } catch (e) { clearTimeout(timer); viaDataUrl(); }
+  });
+}
 const drawCv = $('#drawCanvas'), drawCtx = drawCv.getContext('2d');
 /* color picker: any color via the OS picker; the swatch shows the current color */
 const colorInput = $('#penColor'), colorSwatch = $('#colorSwatch');
@@ -1044,6 +1111,24 @@ async function openDraw(photo) {
   redrawStrokes();
   updateUndoRedo();
   go('draw');
+  /* self-heal: strokes are the source of truth, the PNG layer is derived.
+     A record saved by an older version can hold strokes whose drawingBlob
+     never made it (e.g. toBlob came back null) — such a photo shows no
+     drawing in the viewer/thumbnails/exports. The strokes have just been
+     redrawn onto drawCv, so regenerate the layer from them and persist. */
+  if (strokes.length && !drawPhoto.drawingBlob) {
+    try {
+      const b = await canvasBlobSafe(drawCv);
+      if (b) {
+        drawPhoto.drawingBlob = b;
+        const rec = (await dbGet('photos', drawPhoto.id)) || drawPhoto;
+        rec.strokes = drawPhoto.strokes; rec.drawingBlob = b;
+        await dbPut('photos', rec);
+        const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
+        if (inList) inList.drawingBlob = b;
+      }
+    } catch (e) { /* best effort: drawing itself is unaffected */ }
+  }
 }
 /* One segment of a stroke. `final` is true only when the stroke is complete:
    the exit taper needs the final point count, so during live drawing it is
@@ -1184,16 +1269,50 @@ $('#btnRedo').addEventListener('click', () => {
 });
 $('#btnClear').addEventListener('click', () => askConfirm('描いたものをすべて消しますか？', '全消し', () => { strokes = []; redoStack = []; redrawStrokes(); updateUndoRedo(); }));
 $('#btnDrawCancel').addEventListener('click', back);
+/* Save (完了). Until v0.1.12 this awaited canvas.toBlob and dbPut with no
+   error handling at all: any stall/rejection in that chain (iOS toBlob
+   returning null or never calling back, an IndexedDB write failure)
+   killed the handler before back() — the user saw literally nothing
+   happen, no navigation and no error, and the drawing was lost. Now:
+   the blob comes from canvasBlobSafe (watchdog + dataURL fallback), the
+   record stored is a fresh read from IndexedDB with only strokes /
+   drawingBlob replaced, the write is verified by reading it back (one
+   retry with a regenerated blob), and only a verified save navigates
+   back and shows the check. Any failure keeps the user on the draw
+   screen, drawing intact, with a visible error message. */
 $('#btnDrawDone').addEventListener('click', async () => {
-  if (!drawPhoto) return;
-  drawPhoto.strokes = strokes;
-  drawPhoto.drawingBlob = strokes.length ? await new Promise(r => drawCv.toBlob(r, 'image/png')) : null;
-  await dbPut('photos', drawPhoto);
-  const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
-  if (inList) { inList.strokes = drawPhoto.strokes; inList.drawingBlob = drawPhoto.drawingBlob; }
-  back(); showPhoto();
-  const sc = $('#saveCheck'); sc.classList.remove('hidden'); sc.classList.remove('show'); void sc.offsetWidth; sc.classList.add('show');
-  setTimeout(() => sc.classList.add('hidden'), 950);
+  if (!drawPhoto || drawSaving) return;
+  drawSaving = true;
+  try {
+    const strokesCopy = JSON.parse(JSON.stringify(strokes));
+    let blob = strokesCopy.length ? await canvasBlobSafe(drawCv) : null;
+    if (strokesCopy.length && !blob) throw new Error('drawing layer could not be created');
+    let verified = null;
+    for (let attempt = 0; attempt < 2 && !verified; attempt++) {
+      const rec = (await dbGet('photos', drawPhoto.id)) || drawPhoto;
+      rec.strokes = strokesCopy;
+      rec.drawingBlob = blob;
+      await dbPut('photos', rec);
+      const rb = await dbGet('photos', drawPhoto.id);
+      if (rb && (rb.strokes || []).length === strokesCopy.length &&
+          (strokesCopy.length === 0 ? !rb.drawingBlob : !!(rb.drawingBlob && rb.drawingBlob.size > 0))) {
+        verified = rb;
+      } else if (attempt === 0 && strokesCopy.length) {
+        blob = await canvasBlobSafe(drawCv); /* regenerate and retry once */
+        if (!blob) break;
+      }
+    }
+    if (!verified) throw new Error('drawing could not be verified after save');
+    drawPhoto.strokes = strokesCopy; drawPhoto.drawingBlob = blob;
+    const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
+    if (inList) { inList.strokes = strokesCopy; inList.drawingBlob = blob; }
+    back(); showPhoto();
+    const sc = $('#saveCheck'); sc.classList.remove('hidden'); sc.classList.remove('show'); void sc.offsetWidth; sc.classList.add('show');
+    setTimeout(() => sc.classList.add('hidden'), 950);
+  } catch (e) {
+    console.error('draw save failed', e);
+    showAppMsg('保存できませんでした。もう一度「完了」を押してください', true);
+  } finally { drawSaving = false; }
 });
 
 /* ---------- settings (dedicated screen, v0.1.11) ---------- */
@@ -1250,15 +1369,15 @@ $('#btnInstall').addEventListener('click', async () => {
 });
 $('#chkTestMode').addEventListener('change', e => { settings.testMode = e.target.checked; if (!settings.testMode) $('#camDiag').classList.add('hidden'); saveSettings(); });
 $('#chkShutterSound').addEventListener('change', e => { settings.shutterSound = e.target.checked; saveSettings(); });
-/* delete everything except favourites: starred photos are detached
-   (rollId=null, same mechanism as expiry cleanup / roll swipe-delete) and
-   stay usable from the favourites screen; all rolls are removed and a
-   fresh shooting roll is created */
+/* delete everything except favourites. Starred photos stay usable from
+   the favourites screen; their records are NOT rewritten (v0.1.13, see
+   the favourite-preservation note at cleanupExpired) — clearing the
+   rolls is what detaches them. All rolls are removed and a fresh
+   shooting roll is created. */
 async function deleteNonFavorites() {
   const photos = await dbAll('photos');
   for (const p of photos) {
-    if (p.favorite) { if (p.rollId) { p.rollId = null; await dbPut('photos', p); } procCache.delete(p.id); }
-    else await dbDel('photos', p.id);
+    if (!p.favorite) await dbDel('photos', p.id);
   }
   await dbClear('rolls'); procCache.clear();
   currentRoll = await getOrCreateShootingRoll();
@@ -1270,8 +1389,16 @@ $('#btnDeleteNonFav').addEventListener('click', async () => {
   const detail = 'お気に入り以外の写真 ' + nonFavN + '枚とロール ' + allRolls.length + '本を削除します。' +
     (favN ? 'お気に入りの ' + favN + '枚は残り、お気に入り画面で見られます。' : 'お気に入りにした写真は残ります。') + ' 元に戻せません。';
   askConfirm('お気に入り以外のデータを削除しますか？', '削除', async () => {
+    const favIds = allPhotos.filter(p => p.favorite).map(p => p.id);
     await deleteNonFavorites();
     renderSettings(); updateCounters();
+    /* favourites were never rewritten, but verify each one still decodes;
+       a failure means that photo's data was already damaged before this
+       deletion — report it instead of letting it surface later as a
+       "表示できません" placeholder with no explanation */
+    let bad = 0;
+    for (const id of favIds) { if (!(await verifyFavoriteIntact(id))) bad++; }
+    if (bad) showAppMsg('お気に入り ' + bad + '枚の画像データを確認できませんでした', true);
   }, detail);
 });
 $('#btnDayReset').addEventListener('click', async () => {
