@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.35';
+const APP_VERSION = '0.1.36';
 const MAX_ROLLS = 2; /* rolls held at most: unused stock + the shooting roll (v0.1.35) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -130,28 +130,84 @@ async function processedCanvas(photo) {
   const seed = roll ? roll.seed : hashStr(photo.id);
   const bmp = await createImageBitmap(photo.blob);
   const W = bmp.width, H = bmp.height;
+  /* v0.1.36: photos shot from this version carry tex:1 (set in
+     savePhoto) and get a light film / feature-phone texture layered
+     over the fixed grade below. The first step is an effective-
+     resolution drop — 70% downscale and back up with a whisper of
+     blur — whose result feeds every later stage. Photos without the
+     flag (everything shot before v0.1.36) take the exact old path.
+     The live finder is never touched: this runs only on the
+     display/export pipeline, long after the shot. */
+  const tex = !!photo.tex;
+  let src = bmp;
+  if (tex) {
+    const dw = Math.max(2, Math.round(W * 0.7)), dh = Math.max(2, Math.round(H * 0.7));
+    const down = document.createElement('canvas'); down.width = dw; down.height = dh;
+    down.getContext('2d').drawImage(bmp, 0, 0, dw, dh);
+    const up = document.createElement('canvas'); up.width = W; up.height = H;
+    const uctx = up.getContext('2d');
+    uctx.filter = 'blur(' + Math.max(0.3, W / 1700) + 'px)';
+    uctx.drawImage(down, 0, 0, W, H);
+    src = up;
+  }
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d');
   // peripheral softness: blurred base + sharp center (fixed-focus lens)
   const blurCv = document.createElement('canvas'); blurCv.width = W; blurCv.height = H;
-  const bctx = blurCv.getContext('2d'); bctx.filter = 'blur(' + Math.max(3, W / 220) + 'px)'; bctx.drawImage(bmp, 0, 0);
+  const bctx = blurCv.getContext('2d'); bctx.filter = 'blur(' + Math.max(3, W / 220) + 'px)'; bctx.drawImage(src, 0, 0);
   ctx.drawImage(blurCv, 0, 0);
   const mask = document.createElement('canvas'); mask.width = W; mask.height = H;
   const mctx = mask.getContext('2d');
   const mg = mctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.18, W / 2, H / 2, Math.max(W, H) * 0.62);
   mg.addColorStop(0, 'rgba(0,0,0,1)'); mg.addColorStop(0.75, 'rgba(0,0,0,0.92)'); mg.addColorStop(1, 'rgba(0,0,0,0)');
   mctx.fillStyle = mg; mctx.fillRect(0, 0, W, H);
-  mctx.globalCompositeOperation = 'source-in'; mctx.drawImage(bmp, 0, 0);
+  mctx.globalCompositeOperation = 'source-in'; mctx.drawImage(src, 0, 0);
   ctx.drawImage(mask, 0, 0);
   bmp.close();
   // color grade: warm shift, saturation, contrast (fixed recipe)
   const img = ctx.getImageData(0, 0, W, H); const px = img.data;
   const sat = 1.14, con = 1.07, warm = 10;
+  /* v0.1.36 texture grain fields, generated once per photo at half
+     resolution (the loop samples them 2x2-blocked, like the overlay
+     grain below): texNoise is ~gaussian with sd 6 (0-255 scale),
+     texNoiseC sd 2. Seeded by the photo id, so a photo's grain is
+     the same on every render, like the rest of the grade. */
+  let texNoise = null, texNoiseC = null, tnw = 0, tnLen = 0;
+  if (tex) {
+    const trng = mulberry32(hashStr(photo.id) ^ 0x51f15e);
+    tnw = Math.ceil(W / 2);
+    tnLen = tnw * Math.ceil(H / 2);
+    texNoise = new Float32Array(tnLen); texNoiseC = new Float32Array(tnLen);
+    for (let i = 0; i < tnLen; i++) {
+      texNoise[i] = (trng() + trng() + trng() - 1.5) * 12;
+      texNoiseC[i] = (trng() + trng() + trng() - 1.5) * 4;
+    }
+  }
+  let tx = 0, ty = 0;
   for (let i = 0; i < px.length; i += 4) {
     let r = px[i], g = px[i + 1], b = px[i + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     r = lum + (r - lum) * sat; g = lum + (g - lum) * sat; b = lum + (b - lum) * sat;
     r = (r - 128) * con + 128 + warm; g = (g - 128) * con + 128 + warm * 0.35; b = (b - 128) * con + 128 - warm * 0.8;
+    if (tex) {
+      /* light texture grade (the approved PIL "light" recipe):
+         highlights x1.02, blacks lifted (fade +8), saturation x0.85,
+         warm cast x(1.03, 1.00, 0.94), then grain — luminance noise
+         weighted towards the shadows (factor 1.2 - luminance) plus
+         a third as much colour noise. */
+      r *= 1.02; g *= 1.02; b *= 1.02;
+      r = r * 0.9686 + 8; g = g * 0.9686 + 8; b = b * 0.9686 + 8;
+      const l2 = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = l2 + (r - l2) * 0.85; g = l2 + (g - l2) * 0.85; b = l2 + (b - l2) * 0.85;
+      r *= 1.03; b *= 0.94;
+      const l3 = 0.299 * r + 0.587 * g + 0.114 * b;
+      const ni = (ty >> 1) * tnw + (tx >> 1);
+      let nc1 = ni + 977; if (nc1 >= tnLen) nc1 -= tnLen;
+      let nc2 = ni + 1951; if (nc2 >= tnLen) nc2 -= tnLen;
+      const n = texNoise[ni] * (1.2 - l3 / 255);
+      r += n + texNoiseC[ni]; g += n + texNoiseC[nc1]; b += n + texNoiseC[nc2];
+      if (++tx === W) { tx = 0; ty++; }
+    }
     px[i] = r; px[i + 1] = g; px[i + 2] = b;
   }
   ctx.putImageData(img, 0, 0);
@@ -170,6 +226,13 @@ async function processedCanvas(photo) {
   gctx.putImageData(gimg, 0, 0);
   ctx.save(); ctx.globalAlpha = 0.08; ctx.globalCompositeOperation = 'overlay'; ctx.imageSmoothingEnabled = false;
   ctx.drawImage(grain, 0, 0, W, H); ctx.restore();
+  /* v0.1.36: the texture's own soft vignette (recipe: up to 0.15,
+     outer area only) on top of the grade's vignette below */
+  if (tex) {
+    const tg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.28, W / 2, H / 2, Math.max(W, H) * 0.72);
+    tg.addColorStop(0, 'rgba(0,0,0,0)'); tg.addColorStop(1, 'rgba(0,0,0,0.15)');
+    ctx.fillStyle = tg; ctx.fillRect(0, 0, W, H);
+  }
   // light leak on one frame per roll
   if (roll && photo.index === leakIndexOf(roll)) {
     const lg = ctx.createLinearGradient(W * 0.72, 0, W, 0);
@@ -734,7 +797,7 @@ function pressFeedback() {
 /* shared save path: used by the live capture and the file-input fallback alike */
 async function savePhoto(blob, useFlash) {
   const idx = currentRoll.shotCount + 1;
-  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], drawUsed: false, flashUsed: useFlash };
+  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], drawUsed: false, flashUsed: useFlash, tex: 1 };
   await dbPut('photos', photo);
   currentRoll.shotCount = idx;
   if (idx >= 8) { rollJustCompleted = true;
@@ -1090,7 +1153,14 @@ function drawHud() {
   g.fillRect(ex + 1.5, ey - 1.6, 3, 1.6);
   g.strokeRect(ex, ey, 6.5, 10.5);
   const bars = Math.max(0, Math.min(MAX_ROLLS, hudState.rolls));
-  for (let i = 0; i < bars; i++) g.fillRect(ex + 1.2, ey + 8 - i * 2.6, 4.1, 1.7);
+  /* v0.1.36: the bars now divide the frame's inner height by
+     MAX_ROLLS (one hairline gap between bars), so a full hold fills
+     the frame top to bottom — the old fixed-size bars stopped short
+     and left a gap at the top even at max. held=1 fills the bottom
+     half, held=0 leaves the frame empty. */
+  const ix = ex + 1.1, iy = ey + 1.1, iw = 6.5 - 2.2, ih = 10.5 - 2.2, bgap = 0.8;
+  const bh = (ih - bgap * (MAX_ROLLS - 1)) / MAX_ROLLS;
+  for (let i = 0; i < bars; i++) g.fillRect(ix, iy + ih - (i + 1) * bh - i * bgap, iw, bh);
   g.font = '700 6.5px ui-monospace, Menlo, monospace';
   const t = '' + hudState.rolls;
   g.fillText(t, ex + 3.25 - g.measureText(t).width / 2, ey + 19.5);
