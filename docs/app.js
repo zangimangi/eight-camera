@@ -1,12 +1,12 @@
 'use strict';
-const APP_VERSION = '0.1.34';
-const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
+const APP_VERSION = '0.1.35';
+const MAX_ROLLS = 2; /* rolls held at most: unused stock + the shooting roll (v0.1.35) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
 
 /* ---------- settings (localStorage: settings only) ---------- */
 const SET_KEY = 'eight-camera-settings';
-let settings = { flash: 'auto', shutterSound: true, rollSound: true, testUnlocked: false, testMode: false, devEpoch: 0, seen: false, dayBase: { date: '', count: 0 } };
+let settings = { flash: 'auto', shutterSound: true, rollSound: true, testUnlocked: false, testMode: false, devEpoch: 0, seen: false, dayBase: { date: '', count: 0 }, rollStock: 0, lastRefill: '' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) {}
 /* developer-state generation (v0.1.27): whenever DEV_EPOCH advances, a device
    that had the developer section unlocked / test mode on is reset to locked /
@@ -286,13 +286,49 @@ let photoCtx = { list: [], idx: 0, rollId: null };
 let lastCellRect = null, pendingZoom = false;
 const VIEW_MS = () => settings.testMode ? 60 * 1000 : 7 * 24 * 3600 * 1000;
 
-async function getOrCreateShootingRoll() {
+/* ---------- roll stock & daily refill (v0.1.35) ----------
+   The per-day shot limit (16/day, reset at midnight, in-progress roll
+   discarded by the date change) is gone. The model now:
+   - the shooting roll simply persists across days, remaining shots
+     included — nothing about it is keyed to a date;
+   - rolls are a stock: settings.rollStock counts UNUSED rolls, and the
+     shooting roll (an IndexedDB record, as before) counts as one more.
+     Held total = rollStock + (shooting roll ? 1 : 0), capped at
+     MAX_ROLLS (2), so at most 2 x 8 = 16 shots are ever available;
+   - once per local day (settings.lastRefill), the stock is topped up
+     so the held total is MAX_ROLLS again — never above it, however
+     many days were skipped;
+   - finishing a roll moves it to the album and promotes one stocked
+     roll into the shooting slot; with an empty stock there is no
+     shooting roll and the camera cannot shoot until the next refill.
+   The stock counters live in localStorage settings (not IndexedDB), so
+   the DB format is unchanged. Legacy shooting rolls (created by older
+   versions, carrying their creation date) are found by state alone and
+   carry over untouched; the first refill under the new model tops a
+   migrated device up to MAX_ROLLS held. */
+const NO_ROLL_MSG = 'ロールがありません（明日補充されます）';
+function rollsHeld() { return settings.rollStock + (currentRoll ? 1 : 0); }
+async function refillRollsIfNeeded() {
+  const tk = dayKey(Date.now());
+  if (settings.lastRefill === tk) return;
   const rolls = await dbAll('rolls');
-  let r = rolls.find(x => x.state === 'shooting');
-  if (!r) {
-    r = { id: uid(), state: 'shooting', createdAt: Date.now(), completedAt: null, developAt: null, seed: (Math.random() * 0xFFFFFFFF) >>> 0, shotCount: 0 };
-    await dbPut('rolls', r);
+  const hasShooting = rolls.some(r => r.state === 'shooting');
+  if (settings.rollStock + (hasShooting ? 1 : 0) < MAX_ROLLS) {
+    settings.rollStock = MAX_ROLLS - (hasShooting ? 1 : 0);
   }
+  settings.lastRefill = tk;
+  saveSettings();
+}
+/* The current shooting roll: the existing one if there is one, else
+   one promoted out of stock, else null (nothing to shoot with). */
+async function ensureShootingRoll() {
+  const rolls = await dbAll('rolls');
+  const existing = rolls.find(x => x.state === 'shooting');
+  if (existing) return existing;
+  if (settings.rollStock <= 0) return null;
+  settings.rollStock--; saveSettings();
+  const r = { id: uid(), state: 'shooting', createdAt: Date.now(), completedAt: null, developAt: null, seed: (Math.random() * 0xFFFFFFFF) >>> 0, shotCount: 0 };
+  await dbPut('rolls', r);
   return r;
 }
 /* ---------- expiry cleanup ----------
@@ -318,13 +354,7 @@ async function cleanupExpired() {
     if ((!p.rollId || !rollIds.has(p.rollId)) && now - p.capturedAt > VIEW_MS()) await dbDel('photos', p.id);
   }
 }
-async function todayCount() {
-  const photos = await dbAll('photos');
-  const tk = dayKey(Date.now());
-  let n = photos.filter(p => dayKey(p.capturedAt) === tk).length;
-  if (settings.dayBase.date === tk) n = Math.max(0, n - settings.dayBase.count);
-  return n;
-}
+
 
 /* ---------- view switching ---------- */
 let navDir = 'fwd';
@@ -481,7 +511,7 @@ $('#btnConfirmYes').addEventListener('click', () => { closeDlg(); if (confirmCb)
 /* ---------- camera ---------- */
 const video = $('#finder');
 let stream = null, capturing = false, audioCtx = null, rollJustCompleted = false;
-let shootLeft = DAY_LIMIT; /* cached shots-left-today, refreshed by updateCounters; lets the shutter guard decide synchronously */
+let shootLeft = 8; /* cached shots left in the current roll, refreshed by updateCounters; lets the shutter guard decide synchronously */
 async function startCamera() {
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
@@ -712,7 +742,9 @@ async function savePhoto(blob, useFlash) {
     currentRoll.completedAt = photo.capturedAt;
     currentRoll.developAt = photo.capturedAt;
     await dbPut('rolls', currentRoll);
-    currentRoll = await getOrCreateShootingRoll();
+    /* v0.1.35: the next roll comes out of stock; with an empty stock
+       there is no shooting roll until the next daily refill */
+    currentRoll = await ensureShootingRoll();
   } else {
     await dbPut('rolls', currentRoll);
   }
@@ -722,8 +754,6 @@ async function capture() {
   if (!stream) { $('#camError').classList.remove('hidden'); diag('capture: no stream'); return; }
   capturing = true; $('#shutterBtn').disabled = true;
   try {
-    const tc = await todayCount();
-    if (tc >= DAY_LIMIT) { showCamMsg('今日はもう撮れません'); return; }
     if (currentRoll.shotCount >= 8) { return; }
     /* restart playback inside the shutter flow, then wait for real frames (events / rVFC / currentTime progress) */
     try { const p = video.play(); if (p) p.catch(() => {}); } catch (e) {}
@@ -805,17 +835,18 @@ function shutterTrigger() {
   const now = Date.now();
   if (now - lastTrigger < 450) return;
   lastTrigger = now;
-  /* v0.1.14 bug fix: when no shot can be taken (day limit reached, roll
-     already full, or a capture is in flight), the press feedback used to
+  /* v0.1.14 bug fix: when no shot can be taken (no roll available —
+     the stock model since v0.1.35 — roll already full, or a capture is
+     in flight), the press feedback used to
      fire anyway — shutterTrigger played the sound / blackout / flash /
      film-advance first and capture() only discovered afterwards that it
      could not shoot, so an exhausted camera still "acted" the shot. Now
      the blocked state is decided BEFORE any feedback: no sound, no
      blackout, no flash, no advance — only the disabled look (the button
-     is :disabled, greyed) plus, at the day limit, the plain message. */
+     is :disabled, greyed) plus, when no shot is available, the plain message. */
   if (capturing) return;
   if (!currentRoll || currentRoll.shotCount >= 8 || shootLeft <= 0) {
-    if (shootLeft <= 0) showCamMsg('今日はもう撮れません');
+    if (shootLeft <= 0) showCamMsg(NO_ROLL_MSG);
     diag('shutter blocked: no shot available');
     return;
   }
@@ -865,9 +896,7 @@ $('#shutterBtn').addEventListener('click', shutterTrigger);
 })();
 /* fallback: when getUserMedia is unavailable (e.g. home-screen PWA), shoot via the OS camera through a capture file input */
 $('#btnFileShot').addEventListener('click', async () => {
-  if (!currentRoll) return;
-  const tc = await todayCount();
-  if (tc >= DAY_LIMIT) { showCamMsg('今日はもう撮れません'); return; }
+  if (!currentRoll) { showCamMsg(NO_ROLL_MSG); return; }
   if (currentRoll.shotCount >= 8) { updateCounters(); return; }
   $('#fileCapture').click();
 });
@@ -875,8 +904,7 @@ $('#fileCapture').addEventListener('change', async e => {
   const file = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!file || capturing || !currentRoll) return;
-  const tc = await todayCount();
-  if (tc >= DAY_LIMIT || currentRoll.shotCount >= 8) { updateCounters(); return; }
+  if (currentRoll.shotCount >= 8) { updateCounters(); return; }
   capturing = true;
   try {
     let bmp = null;
@@ -907,22 +935,27 @@ $('#fileCapture').addEventListener('change', async e => {
   }
 });
 async function updateCounters(pop) {
-  if (!currentRoll) return;
+  /* v0.1.35: every counter refresh first runs the daily refill (a date
+     change while the app sat open tops the stock back up) and promotes
+     a stocked roll into an empty shooting slot, so the displays below
+     always reflect the stock model. */
+  await refillRollsIfNeeded();
+  if (!currentRoll) currentRoll = await ensureShootingRoll();
+  const held = rollsHeld();
+  shootLeft = currentRoll ? Math.max(0, 8 - currentRoll.shotCount) : 0;
   /* v0.1.14 bug fix — the counter used to show the NEW roll's remaining
      count the instant a roll was finished (savePhoto swaps currentRoll
      to a fresh roll before updateCounters runs), so right after using a
      roll up the display read "8 / 8" again, indistinguishable from a
-     fresh roll; and at the day limit it still read 8 even though no
+     fresh roll; and with no shots left it still read 8 even though no
      shot could be taken. Now:
-       - the displayed remainder is min(roll remainder, today's left),
-         so at the day limit it reads 0;
+       - the displayed remainder is the current roll's remainder (0
+         when there is no roll at all);
        - on the update right after a roll completes, it holds 0 (the
          finished roll) through the completion glow/toast, then re-renders
          with the new roll's count. */
-  const left = Math.max(0, DAY_LIMIT - await todayCount());
-  shootLeft = left;
   const completedNow = rollJustCompleted;
-  let remain = Math.min(8 - currentRoll.shotCount, left);
+  let remain = shootLeft;
   if (completedNow) remain = 0;
   const el = $('#remainCount');
   el.textContent = remain;
@@ -940,11 +973,13 @@ async function updateCounters(pop) {
     setTimeout(() => { if (!rollJustCompleted) updateCounters(); }, 1300); /* now show the new roll's count */
   }
   document.querySelectorAll('#remainSeg i').forEach((s, i) => s.classList.toggle('off', i >= remain));
-  /* v0.1.28: the LCD header shows a battery glyph (HTML) + this number only */
-  $('#todayRemain').textContent = '' + left;
+  /* v0.1.28: the LCD header shows a battery glyph (HTML) + this number only.
+     v0.1.35: the number is the rolls held (stock + shooting roll, max 2);
+     it drops by one when a roll is used up, not when one is started. */
+  $('#todayRemain').textContent = '' + held;
   /* v0.1.29: mirror the same state into the canvas HUD */
-  hudState.remain = remain; hudState.left = left; drawHud();
-  $('#shutterBtn').disabled = left <= 0 || capturing;
+  hudState.remain = remain; hudState.rolls = held; drawHud();
+  $('#shutterBtn').disabled = remain <= 0 || capturing;
 }
 const FLASH_LABELS = { on: 'オン', off: 'オフ', auto: 'オート' };
 function renderFlash() {
@@ -980,7 +1015,7 @@ function renderFlash() {
 const lcdView = $('#lcdView'), lcdHud = $('#lcdHud'), camViewEl = $('#view-camera');
 const lcdCtx = lcdView ? lcdView.getContext('2d') : null;
 const hudCtx = lcdHud ? lcdHud.getContext('2d') : null;
-let hudState = { remain: 8, left: DAY_LIMIT, popAt: 0, glowUntil: 0 };
+let hudState = { remain: 8, rolls: MAX_ROLLS, popAt: 0, glowUntil: 0 };
 const HUD_DW = 183; /* design width: drawHud() lays out in the 183x275
    space and the context is scaled by lcdHud.width / HUD_DW (v0.1.30) */
 function drawHud() {
@@ -1045,16 +1080,19 @@ function drawHud() {
     g.strokeStyle = '#fff'; g.lineWidth = 1; g.stroke();
   }
   g.restore();
-  /* today's remainder, right: battery glyph over the number */
+  /* rolls held, right: battery glyph over the number (v0.1.35: the
+     glyph IS the remaining-rolls gauge — one filled bar per held roll,
+     filled from the bottom, max MAX_ROLLS; the number below is the
+     same count) */
   g.save();
   const ex = W - 11.5, ey = 5;
   g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 1;
   g.fillRect(ex + 1.5, ey - 1.6, 3, 1.6);
   g.strokeRect(ex, ey, 6.5, 10.5);
-  g.fillRect(ex + 1.2, ey + 5.4, 4.1, 1.7);
-  g.fillRect(ex + 1.2, ey + 8, 4.1, 1.7);
+  const bars = Math.max(0, Math.min(MAX_ROLLS, hudState.rolls));
+  for (let i = 0; i < bars; i++) g.fillRect(ex + 1.2, ey + 8 - i * 2.6, 4.1, 1.7);
   g.font = '700 6.5px ui-monospace, Menlo, monospace';
-  const t = '' + hudState.left;
+  const t = '' + hudState.rolls;
   g.fillText(t, ex + 3.25 - g.measureText(t).width / 2, ey + 19.5);
   g.restore();
   g.setTransform(1, 0, 0, 1, 0, 0);
@@ -2205,10 +2243,13 @@ document.querySelectorAll('#view-settings .srow').forEach(row => {
     }
   });
 });
+/* dev only: force the daily refill now (v0.1.35: tops the held rolls
+   back up to MAX_ROLLS; replaces the old per-day counter reset) */
 $('#btnDayReset').addEventListener('click', async () => {
-  const photos = await dbAll('photos');
-  const tk = dayKey(Date.now());
-  settings.dayBase = { date: tk, count: photos.filter(p => dayKey(p.capturedAt) === tk).length };
+  const rolls = await dbAll('rolls');
+  const hasShooting = rolls.some(r => r.state === 'shooting');
+  settings.rollStock = MAX_ROLLS - (hasShooting ? 1 : 0);
+  settings.lastRefill = dayKey(Date.now());
   saveSettings(); updateCounters();
 });
 $('#btnUpdate').addEventListener('click', async () => {
@@ -2239,7 +2280,11 @@ $('#btnWipe').addEventListener('click', async () => {
   const detail = 'ロール ' + allRolls.length + '本 ・ 写真 ' + allPhotos.length + '枚 をすべて削除します。元に戻せません。';
   askConfirm('すべての写真とロールを削除しますか？', 'すべて削除', async () => {
   await dbClear('photos'); await dbClear('rolls'); procCache.clear();
-  currentRoll = await getOrCreateShootingRoll();
+  /* v0.1.35: a wipe also resets the roll stock, which then refills to
+     full for today like a fresh install */
+  settings.rollStock = 0; settings.lastRefill = ''; saveSettings();
+  await refillRollsIfNeeded();
+  currentRoll = await ensureShootingRoll();
   renderSettings(); updateCounters();
   }, detail);
 });
@@ -2355,7 +2400,10 @@ if ('serviceWorker' in navigator) {
   { const uv = $('#updateVer'); if (uv) uv.textContent = APP_VERSION; }
   await openDB();
   await cleanupExpired();
-  currentRoll = await getOrCreateShootingRoll();
+  /* v0.1.35: daily refill first (a migrated shooting roll counts as
+     held), then the shooting slot is filled from stock if empty */
+  await refillRollsIfNeeded();
+  currentRoll = await ensureShootingRoll();
   renderFlash();
   if (!settings.seen) $('#firstNotice').classList.remove('hidden');
   await updateCounters();
@@ -2390,7 +2438,7 @@ async function runSelfTest() {
       log('strokes-saved export:' + b3.size);
       const zip = await zipBlob([{ name: 'a.jpg', blob: b1, time: Date.now() }]);
       log('zip:' + zip.size + ':' + (await zip.slice(0, 2).text()));
-      log('today:' + await todayCount());
+      log('rolls: stock=' + settings.rollStock + ' held=' + rollsHeld());
       currentRollId = ready.id; go('roll'); await renderRoll(ready.id);
       log('grid-rendered');
     }
