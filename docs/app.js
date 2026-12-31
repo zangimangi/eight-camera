@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.33';
+const APP_VERSION = '0.1.34';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -460,11 +460,18 @@ addSwipeNav($('#view-settings'), {
 
 /* ---------- confirm dialog ---------- */
 let confirmCb = null;
-function askConfirm(msg, yesLabel, cb, detail) {
+function askConfirm(msg, yesLabel, cb, detail, opts) {
   $('#confirmMsg').textContent = msg;
   const det = $('#confirmDetail');
   if (det) { if (detail) { det.textContent = detail; det.classList.remove('hidden'); } else { det.textContent = ''; det.classList.add('hidden'); } }
-  $('#btnConfirmYes').textContent = yesLabel || '削除';
+  const yes = $('#btnConfirmYes');
+  yes.textContent = yesLabel || '削除';
+  /* opts.danger === false gives the yes button the plain style (the
+     non-destructive draw-save confirmation, v0.1.34); every call resets
+     both the style and the no label so nothing leaks into the next
+     dialog */
+  yes.classList.toggle('danger', !(opts && opts.danger === false));
+  $('#btnConfirmNo').textContent = (opts && opts.noLabel) || 'キャンセル';
   confirmCb = cb; const d = $('#confirmDlg'); d.classList.remove('hidden', 'closing');
 }
 function closeDlg() { const d = $('#confirmDlg'); if (d.classList.contains('hidden')) return; d.classList.add('closing'); setTimeout(() => { d.classList.add('hidden'); d.classList.remove('closing'); }, REDUCED ? 0 : 170); }
@@ -1577,9 +1584,14 @@ async function showPhoto() {
   if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
-  /* v0.1.33: drawing is once per photo — a photo whose one chance is
-     spent does not get the 描く button at all (not a disabled button) */
-  $('#btnDraw').style.display = drawUsed(p) ? 'none' : '';
+  /* v0.1.33/0.1.34: drawing is once per photo. A photo whose one chance
+     is spent keeps the 描く button as an inert status mark (green pencil
+     with a check badge, .drawn in the stylesheet) instead of it
+     vanishing; the click handler below and the openDraw guard still
+     refuse to reopen the editor for it. */
+  { const bd = $('#btnDraw'), spent = drawUsed(p);
+    bd.classList.toggle('drawn', spent);
+    bd.setAttribute('aria-disabled', spent ? 'true' : 'false'); }
   { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日') : ''; } }
   renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
@@ -2066,7 +2078,7 @@ $('#btnDrawCancel').addEventListener('click', back);
    retry with a regenerated blob), and only a verified save navigates
    back and shows the check. Any failure keeps the user on the draw
    screen, drawing intact, with a visible error message. */
-$('#btnDrawDone').addEventListener('click', async () => {
+async function saveDrawing() {
   if (!drawPhoto || drawSaving) return;
   drawSaving = true;
   try {
@@ -2102,6 +2114,14 @@ $('#btnDrawDone').addEventListener('click', async () => {
     console.error('draw save failed', e);
     showAppMsg('保存できませんでした。もう一度「完了」を押してください', true);
   } finally { drawSaving = false; }
+}
+/* v0.1.34: every 完了 press asks first — saving spends the photo's one
+   drawing chance (v0.1.33), so it must never happen on a stray tap.
+   Cancelling returns to the draw screen untouched and unspent; an
+   empty canvas is confirmed exactly the same way (no special case). */
+$('#btnDrawDone').addEventListener('click', () => {
+  if (!drawPhoto || drawSaving) return;
+  askConfirm('保存すると描き直せません', '保存する', () => { saveDrawing(); }, null, { danger: false, noLabel: 'やめる' });
 });
 
 /* ---------- settings (dedicated screen, v0.1.11) ---------- */

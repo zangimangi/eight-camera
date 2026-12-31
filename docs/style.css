@@ -149,6 +149,15 @@ button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;-we
 .photo-bar button{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;letter-spacing:.03em;padding:4px 10px;color:rgba(255,255,255,.94);transition:opacity .1s,transform .07s ease-out}
 .photo-bar button:active{opacity:.55;transform:scale(.94)}
 .photo-bar button svg{display:block}
+/* v0.1.34: a photo whose one drawing chance is spent keeps the 描く
+   button as an inert status mark — green pencil plus a check badge —
+   instead of the button disappearing. No press feedback, plain cursor. */
+#btnDraw .draw-ico{position:relative;display:block;line-height:0}
+#btnDraw .draw-check{position:absolute;right:-7px;bottom:-5px;display:none}
+#btnDraw.drawn{cursor:default}
+#btnDraw.drawn .draw-ico{color:#34c759}
+#btnDraw.drawn .draw-check{display:block}
+#btnDraw.drawn:active{opacity:1;transform:none;background:transparent}
 
 /* ============ drawing ============ */
 #view-draw{position:relative}
