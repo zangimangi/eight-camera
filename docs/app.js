@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.32';
+const APP_VERSION = '0.1.33';
 const DAY_LIMIT = 16; /* per-day shot limit: 8 shots x 2 rolls (v0.1.11) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -697,7 +697,7 @@ function pressFeedback() {
 /* shared save path: used by the live capture and the file-input fallback alike */
 async function savePhoto(blob, useFlash) {
   const idx = currentRoll.shotCount + 1;
-  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], flashUsed: useFlash };
+  const photo = { id: uid(), rollId: currentRoll.id, index: idx, capturedAt: Date.now(), blob, drawingBlob: null, strokes: [], drawUsed: false, flashUsed: useFlash };
   await dbPut('photos', photo);
   currentRoll.shotCount = idx;
   if (idx >= 8) { rollJustCompleted = true;
@@ -1577,6 +1577,9 @@ async function showPhoto() {
   if (pendingZoom) { pendingZoom = false; for (const el of [photoImg, photoDraw]) { el.classList.remove('zoom-in'); void el.offsetWidth; el.classList.add('zoom-in'); } }
   pv = { scale: 1, tx: 0, ty: 0 }; applyPv();
   $('#photoTitle').textContent = (photoCtx.idx + 1) + ' / ' + photoCtx.list.length;
+  /* v0.1.33: drawing is once per photo — a photo whose one chance is
+     spent does not get the 描く button at all (not a disabled button) */
+  $('#btnDraw').style.display = drawUsed(p) ? 'none' : '';
   { const pm = $('#photoMeta'); if (pm) { const r = photoCtx.rollId ? await dbGet('rolls', photoCtx.rollId) : null; pm.textContent = r ? ('あと' + daysLeft(r) + '日') : ''; } }
   renderPeek(-1); renderPeek(1); /* preload neighbours for the drag peek */
 }
@@ -1586,7 +1589,7 @@ function stepPhoto(d) {
   photoCtx.idx = n; showPhoto();
 }
 $('#btnShare').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) shareOrDownload([p]); });
-$('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p) openDraw(p); });
+$('#btnDraw').addEventListener('click', () => { const p = photoCtx.list[photoCtx.idx]; if (p && !drawUsed(p)) openDraw(p); });
 /* viewer chrome: a clean single tap (not a swipe or pinch) toggles the bars.
    There is no double-tap zoom anywhere in the app (v0.1.9: pinch only), so the
    toggle fires immediately instead of waiting to disambiguate a second tap. */
@@ -1778,7 +1781,22 @@ document.querySelectorAll('#widthRow button').forEach(b => b.addEventListener('c
   penWidthIdx = +b.dataset.w;
   document.querySelectorAll('#widthRow button').forEach(x => x.classList.remove('on')); b.classList.add('on');
 }));
+/* v0.1.33: drawing is once per photo (user-approved 案B). The chance is
+   spent ONLY by a verified save from the draw screen, which sets
+   drawUsed; leaving the draw screen without saving — cancel, back, any
+   navigation — never spends it, and the in-session strokes live only in
+   the draw screen's working copy until then. Nothing auto-saves a
+   draft: the only writes of strokes/drawingBlob outside the save
+   handler are derived-data heals for photos that already carry strokes.
+   Used test: the flag OR any existing drawing (blob or strokes).
+   Records saved before v0.1.33 have no flag, so a photo that already
+   carries a drawing counts as used through its drawing alone — flag
+   and drawing can never disagree about a photo that was drawn on. */
+function drawUsed(p) {
+  return !!p && (p.drawUsed === true || !!p.drawingBlob || ((p.strokes || []).length > 0));
+}
 async function openDraw(photo) {
+  if (!photo || drawUsed(photo)) return; /* spent chances never reopen */
   drawPhoto = photo;
   const cv = await processedCanvas(photo);
   const base = $('#baseCanvas'); base.width = cv.width; base.height = cv.height;
@@ -2060,11 +2078,12 @@ $('#btnDrawDone').addEventListener('click', async () => {
       const rec = (await dbGet('photos', drawPhoto.id)) || drawPhoto;
       rec.strokes = strokesCopy;
       rec.drawingBlob = blob;
+      rec.drawUsed = true; /* v0.1.33: a verified save spends the one chance */
       await dbPut('photos', rec);
       const rb = await dbGet('photos', drawPhoto.id);
       /* v0.1.19: the read-back check also proves the stored layer
          DECODES (probeBlob), not merely that it is non-empty */
-      if (rb && (rb.strokes || []).length === strokesCopy.length &&
+      if (rb && rb.drawUsed === true && (rb.strokes || []).length === strokesCopy.length &&
           (strokesCopy.length === 0 ? !rb.drawingBlob : await probeBlob(rb.drawingBlob))) {
         verified = rb;
       } else if (attempt === 0 && strokesCopy.length) {
@@ -2073,9 +2092,9 @@ $('#btnDrawDone').addEventListener('click', async () => {
       }
     }
     if (!verified) throw new Error('drawing could not be verified after save');
-    drawPhoto.strokes = strokesCopy; drawPhoto.drawingBlob = blob;
+    drawPhoto.strokes = strokesCopy; drawPhoto.drawingBlob = blob; drawPhoto.drawUsed = true;
     const inList = photoCtx.list.find(p => p.id === drawPhoto.id);
-    if (inList) { inList.strokes = strokesCopy; inList.drawingBlob = blob; }
+    if (inList) { inList.strokes = strokesCopy; inList.drawingBlob = blob; inList.drawUsed = true; }
     back(); showPhoto();
     const sc = $('#saveCheck'); sc.classList.remove('hidden'); sc.classList.remove('show'); void sc.offsetWidth; sc.classList.add('show');
     setTimeout(() => sc.classList.add('hidden'), 950);
