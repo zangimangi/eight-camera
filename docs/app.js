@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '0.1.36';
+const APP_VERSION = '0.1.37';
 const MAX_ROLLS = 2; /* rolls held at most: unused stock + the shooting roll (v0.1.35) */
 const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 const $ = s => document.querySelector(s);
@@ -401,21 +401,32 @@ async function ensureShootingRoll() {
    survived their roll) is unreachable in the UI and is deleted once it
    is older than the view window. Legacy `favorite` fields on existing
    records are simply ignored. */
+let cleanupInFlight = false;
 async function cleanupExpired() {
-  const now = Date.now(); const rolls = await dbAll('rolls');
-  const rollIds = new Set(rolls.map(r => r.id));
-  for (const r of rolls) {
-    if ((r.state === 'ready' || r.state === 'developed') && r.developAt && now - r.developAt > VIEW_MS()) {
-      const photos = await photosOfRoll(r.id);
-      for (const p of photos) await dbDel('photos', p.id);
-      await dbDel('rolls', r.id);
-      rollIds.delete(r.id);
+  /* v0.1.37: re-entrancy guard. The day-rollover maintenance (app
+     resume / date-change check) can call this while the init-time
+     call is still running; a concurrent second pass would walk the
+     same rolls and photos and repeat the same deletes, so it is
+     skipped instead — the pass already in flight covers the same
+     expiry set (expiry is measured in days, not milliseconds). */
+  if (cleanupInFlight) return;
+  cleanupInFlight = true;
+  try {
+    const now = Date.now(); const rolls = await dbAll('rolls');
+    const rollIds = new Set(rolls.map(r => r.id));
+    for (const r of rolls) {
+      if ((r.state === 'ready' || r.state === 'developed') && r.developAt && now - r.developAt > VIEW_MS()) {
+        const photos = await photosOfRoll(r.id);
+        for (const p of photos) await dbDel('photos', p.id);
+        await dbDel('rolls', r.id);
+        rollIds.delete(r.id);
+      }
     }
-  }
-  const photos = await dbAll('photos');
-  for (const p of photos) {
-    if ((!p.rollId || !rollIds.has(p.rollId)) && now - p.capturedAt > VIEW_MS()) await dbDel('photos', p.id);
-  }
+    const photos = await dbAll('photos');
+    for (const p of photos) {
+      if ((!p.rollId || !rollIds.has(p.rollId)) && now - p.capturedAt > VIEW_MS()) await dbDel('photos', p.id);
+    }
+  } finally { cleanupInFlight = false; }
 }
 
 
@@ -1250,12 +1261,49 @@ video.addEventListener('loadedmetadata', fitVideo);
 if (window.ResizeObserver && lcdScreenEl) new ResizeObserver(() => { fitVideo(); sizeLcdCanvases(); }).observe(lcdScreenEl);
 window.addEventListener('resize', fitVideo);
 window.addEventListener('resize', sizeLcdCanvases);
+/* ---------- day-rollover maintenance (v0.1.37) ----------
+   The daily refill and the expiry cleanup used to run only at init
+   (the refill also inside updateCounters). A copy that resumed from
+   the background without a reload — or sat open across midnight —
+   therefore kept yesterday's state: with the stock empty the shutter
+   stayed disabled even though the no-roll toast had promised a refill
+   "tomorrow", until some unrelated action happened to refresh the
+   counters. The same maintenance now runs when the app returns to the
+   foreground and when the local date rolls over while it stays open.
+   Both steps are idempotent — the refill is gated on
+   settings.lastRefill, the cleanup on the in-flight guard above —
+   and the wrapper's own guard keeps overlapping triggers (a
+   visibilitychange and a pageshow arriving together, the interval
+   firing mid-resume) from stacking duplicate runs. */
+let lastDayKey = dayKey(Date.now());
+let dailyMaintInFlight = false;
+async function runDailyMaintenance() {
+  if (dailyMaintInFlight) return;
+  dailyMaintInFlight = true;
+  lastDayKey = dayKey(Date.now());
+  try {
+    await cleanupExpired();
+    await updateCounters();
+  } catch (e) { diag('daily maintenance failed: ' + (e && e.message)); }
+  finally { dailyMaintInFlight = false; }
+}
+/* While the app stays open, notice the local date changing. One cheap
+   Date comparison per minute is plenty: a return from the background
+   is covered separately by resumeCamera, background timers are
+   throttled by the OS anyway, and this keeps the refill landing
+   within a minute of midnight at negligible cost. */
+function checkDayRollover() {
+  if (dayKey(Date.now()) !== lastDayKey) runDailyMaintenance();
+}
+setInterval(checkDayRollover, 60000);
+
 /* reopening / returning to the app: if iOS ended the stream while
    backgrounded, restart it; either way re-play and re-fit, since the
    stream's dimensions may only settle after a short delay. */
 let resumeArmed = false;
 function resumeCamera() {
   if (!resumeArmed) return;
+  runDailyMaintenance();
   fitVideo();
   const track = stream && stream.getVideoTracks && stream.getVideoTracks()[0];
   if (!stream || !track || track.readyState === 'ended') { diag('resume: stream ended, restarting camera'); startCamera(); return; }
